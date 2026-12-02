@@ -40,6 +40,7 @@ jobs:
       TARGET_URL: ${{ inputs.target_url }}
       THEME_COLOR: ${{ inputs.theme_color }}
       ICON_URL: ${{ inputs.icon_url }}
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -52,42 +53,31 @@ jobs:
           mkdir winapp
           cd winapp
 
-          $hasIcon = $false
-          if ($env:ICON_URL -match "^https?://") {
-            try {
-              Invoke-WebRequest -Uri $env:ICON_URL -OutFile "icon.png" -UseBasicParsing
-              npx --yes png-to-ico icon.png > icon.ico
-              if ((Test-Path "icon.ico") -and ((Get-Item "icon.ico").Length -gt 0)) {
-                $hasIcon = $true
-              }
-            } catch {
-              Write-Host "Icon conversion skipped: $_"
-            }
-          }
-
-          $winCfg = @{ target = @(@{ target = "nsis"; arch = @("x64") }) }
-          if ($hasIcon) { $winCfg.icon = "icon.ico" }
-
           $safeSlug = ($env:APP_NAME -replace '[^a-zA-Z0-9_-]', '-').ToLower().Trim('-')
           if ([string]::IsNullOrWhiteSpace($safeSlug)) { $safeSlug = "citbyte-app" }
 
           $pkg = @{
             name = $safeSlug
             version = "1.0.0"
+            description = "$($env:APP_NAME) Desktop Application"
+            author = "CitByte"
             main = "main.js"
             scripts = @{ build = "electron-builder --win --x64" }
             build = @{
               appId = $env:PACKAGE_ID
               productName = $env:APP_NAME
-              win = $winCfg
+              win = @{
+                target = @(@{ target = "nsis"; arch = @("x64") })
+                signAndEditExecutable = $false
+              }
               nsis = @{
                 oneClick = $false
                 allowToChangeInstallationDirectory = $true
               }
             }
             devDependencies = @{
-              electron = "^29.0.0"
-              "electron-builder" = "^24.13.3"
+              electron = "^31.2.1"
+              "electron-builder" = "^25.1.8"
             }
           } | ConvertTo-Json -Depth 6
           Set-Content -Path package.json -Value $pkg -Encoding UTF8
@@ -110,7 +100,7 @@ jobs:
           )
           Set-Content -Path main.js -Value $mainLines -Encoding UTF8
 
-          npm install
+          npm install --no-audit --no-fund
           npx electron-builder --win --x64
 
       - name: Publish Windows .EXE to Release
@@ -128,6 +118,7 @@ jobs:
       PACKAGE_ID: ${{ inputs.package_id }}
       TARGET_URL: ${{ inputs.target_url }}
       THEME_COLOR: ${{ inputs.theme_color }}
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -142,15 +133,17 @@ jobs:
             const pkg = {
               name: "citbyte-mac-app",
               version: "1.0.0",
+              description: process.env.APP_NAME + " macOS Application",
+              author: "CitByte",
               main: "main.js",
               build: {
                 appId: process.env.PACKAGE_ID,
                 productName: process.env.APP_NAME,
-                mac: { target: ["dmg"] }
+                mac: { target: ["dmg"], identity: null }
               },
               devDependencies: {
-                electron: "^29.0.0",
-                "electron-builder": "^24.13.3"
+                electron: "^31.2.1",
+                "electron-builder": "^25.1.8"
               }
             };
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
@@ -170,7 +163,7 @@ jobs:
               "app.on(\"window-all-closed\", () => { if (process.platform !== \"darwin\") app.quit(); });"
             ].join("\n"));
           '
-          npm install
+          npm install --no-audit --no-fund
           npx electron-builder --mac
 
       - name: Publish macOS .DMG to Release
