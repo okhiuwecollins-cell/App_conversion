@@ -240,41 +240,59 @@ jobs:
       PULL_TO_REFRESH: ${{ inputs.pull_to_refresh }}
       ALLOW_ALL_LINKS: ${{ inputs.allow_all_links }}
     steps:
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Configure Android SDK
+      - name: Configure Java 17, Android SDK & Gradle 8.5
         run: |
+          # 1. Select Java 17 (pre-installed on Ubuntu runners, fallback to apt)
+          J17="${JAVA_HOME_17_X64:-}"
+          if [ -z "$J17" ] || [ ! -d "$J17" ]; then
+            J17=$(find /usr/lib/jvm -maxdepth 2 -type d -name "*17*" 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$J17" ] || [ ! -d "$J17" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq openjdk-17-jdk
+            J17=$(find /usr/lib/jvm -maxdepth 2 -type d -name "*17*" 2>/dev/null | head -n 1)
+          fi
+          echo "JAVA_HOME=$J17" >> $GITHUB_ENV
+          echo "$J17/bin" >> $GITHUB_PATH
+          export JAVA_HOME="$J17"
+          export PATH="$J17/bin:$PATH"
+          java -version
+
+          # 2. Configure Android SDK (API 34 + Build-Tools 34.0.0)
           SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          if [ ! -d "$SDK_DIR" ]; then
+          if [ ! -d "$SDK_DIR/platforms/android-34" ] || [ ! -d "$SDK_DIR/build-tools/34.0.0" ]; then
             mkdir -p "$HOME/android-sdk/cmdline-tools"
             curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline.zip
             unzip -q /tmp/cmdline.zip -d "$HOME/android-sdk/cmdline-tools"
             mv "$HOME/android-sdk/cmdline-tools/cmdline-tools" "$HOME/android-sdk/cmdline-tools/latest"
             SDK_DIR="$HOME/android-sdk"
-          fi
-          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
-          SDKMANAGER=$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1)
-          if [ -n "$SDKMANAGER" ]; then
-            chmod +x "$SDKMANAGER"
-            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
           fi
 
-      - name: Setup Gradle 8.5
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.5'
+          # Ensure SDK licenses are present and writable
+          if [ -w "$SDK_DIR" ]; then
+            mkdir -p "$SDK_DIR/licenses"
+          else
+            sudo mkdir -p "$SDK_DIR/licenses" && sudo chmod -R a+rwX "$SDK_DIR/licenses" || true
+          fi
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\nd56f5187479451eabf01fb78af6dfcb131a6481e\n8933bad161af4178b1185d1a37fbf41ea5269c55\n" > "$SDK_DIR/licenses/android-sdk-license" 2>/dev/null || true
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n504667f4c0de7af1a06de9f4b1727b84351f2910\n" > "$SDK_DIR/licenses/android-sdk-preview-license" 2>/dev/null || true
+
+          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
+
+          # 3. Install exact Gradle 8.5 (matches AGP 8.2.2)
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.5-bin.zip -o /tmp/gradle-8.5.zip
+          unzip -q /tmp/gradle-8.5.zip -d /tmp
+          echo "/tmp/gradle-8.5/bin" >> $GITHUB_PATH
+          /tmp/gradle-8.5/bin/gradle --version
 
       - name: Generate & Build Signed Android APK/AAB
         run: |
           mkdir -p androidapp/app/src/main/java/app/citbyte/wrapper
           mkdir -p androidapp/app/src/main/res/mipmap-xxxhdpi
           mkdir -p androidapp/app/src/main/res/values
+          mkdir -p androidapp/dist
           cd androidapp
 
           echo "sdk.dir=$ANDROID_HOME" > local.properties
@@ -332,7 +350,7 @@ jobs:
           }
           EOF
 
-          keytool -genkey -noprompt -keystore app/release.keystore -alias citbyte -keyalg RSA -keysize 2048 -validity 10000 -storepass citbyte123 -keypass citbyte123 -dname "CN=CitByte,O=CitByte,C=NG"
+          keytool -genkeypair -noprompt -keystore app/release.keystore -alias citbyte -keyalg RSA -keysize 2048 -validity 10000 -storepass citbyte123 -keypass citbyte123 -dname "CN=CitByte,O=CitByte,C=NG"
 
           cat << EOF > app/build.gradle.kts
           plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
@@ -375,8 +393,16 @@ jobs:
           def kt_escape(s):
               return s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
 
-          app_name = html.escape(os.environ["APP_NAME"])
-          target_url = os.environ["TARGET_URL"]
+          def android_xml_string(s):
+              s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+              s = s.replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
+              if s.startswith("@") or s.startswith("?"):
+                  s = "\\" + s
+              return s
+
+          raw_name = os.environ["APP_NAME"].strip() or "CitByte App"
+          app_name = android_xml_string(raw_name)
+          target_url = os.environ["TARGET_URL"].strip()
           parsed_host = (urllib.parse.urlparse(target_url).hostname or "").lower()
           color = os.environ.get("THEME_COLOR") or "#0f172a"
           pull_enabled = "true" if os.environ.get("PULL_TO_REFRESH", "1") == "1" else "false"
@@ -453,8 +479,8 @@ jobs:
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 webChromeClient = WebChromeClient()
                 webViewClient = object : WebViewClient() {{
-                  override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {{
-                    val uri = req.url ?: return false
+                  override fun shouldOverrideUrlLoading(view: WebView?, req: WebResourceRequest?): Boolean {{
+                    val uri = req?.url ?: return false
                     val urlStr = uri.toString()
                     val scheme = (uri.scheme ?: "").lowercase()
                     val host = (uri.host ?: "").lowercase()
@@ -467,7 +493,7 @@ jobs:
                             startActivity(intent)
                           }} else {{
                             val fbUrl = intent.getStringExtra("browser_fallback_url")
-                            if (!fbUrl.isNullOrEmpty()) view.loadUrl(fbUrl)
+                            if (!fbUrl.isNullOrEmpty()) view?.loadUrl(fbUrl)
                           }}
                           true
                         }} catch (_: Exception) {{ true }}
@@ -503,10 +529,15 @@ jobs:
               f.write(kt)
           PY
 
+          SAFE_SLUG=$(echo "$APP_NAME" | tr -cd '[:alnum:]_-' | tr '[:upper:]' '[:lower:]')
+          [ -z "$SAFE_SLUG" ] && SAFE_SLUG="citbyte_app"
+
           if [ "$PLATFORM" = "android_aab" ]; then
             gradle bundleRelease --no-daemon
+            cp app/build/outputs/bundle/release/*.aab "dist/${SAFE_SLUG}.aab"
           else
             gradle assembleRelease --no-daemon
+            cp app/build/outputs/apk/release/*.apk "dist/${SAFE_SLUG}.apk"
           fi
 
       - name: Publish Android APK/AAB to Release
@@ -514,9 +545,7 @@ jobs:
         with:
           tag_name: ${{ inputs.release_tag }}
           name: "${{ inputs.app_name }} (${{ inputs.platform }})"
-          files: |
-            androidapp/app/build/outputs/apk/release/*.apk
-            androidapp/app/build/outputs/bundle/release/*.aab
+          files: androidapp/dist/*
 
   build_ios:
     if: ${{ inputs.platform == 'ios_ipa' }}
@@ -531,7 +560,7 @@ jobs:
       ALLOW_ALL_LINKS: ${{ inputs.allow_all_links }}
     steps:
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
 
       - name: Generate & Build iOS .IPA
         run: |
@@ -558,23 +587,16 @@ jobs:
           color_hex = (os.environ.get("THEME_COLOR") or "#0f172a").lstrip("#")
           pull_enabled = "true" if os.environ.get("PULL_TO_REFRESH", "1") == "1" else "false"
           allow_all = "true" if os.environ.get("ALLOW_ALL_LINKS", "1") == "1" else "false"
-          has_icon = os.path.exists("Assets.xcassets/AppIcon.appiconset/icon-1024.png")
+          has_icon = os.path.exists("Assets.xcassets/AppIcon.appiconset/icon-1024.png") and os.path.getsize("Assets.xcassets/AppIcon.appiconset/icon-1024.png") > 0
 
           if has_icon:
-              contents = {
-                  "images": [{"filename": "icon-1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
-                  "info": {"author": "xcode", "version": 1}
-              }
-          else:
-              contents = {
-                  "images": [{"idiom": "universal", "platform": "ios", "size": "1024x1024"}],
-                  "info": {"author": "xcode", "version": 1}
-              }
-          with open("Assets.xcassets/AppIcon.appiconset/Contents.json", "w") as f:
-              json.dump(contents, f, indent=2)
-
-          with open("Assets.xcassets/Contents.json", "w") as f:
-              json.dump({"info": {"author": "xcode", "version": 1}}, f, indent=2)
+              with open("Assets.xcassets/AppIcon.appiconset/Contents.json", "w") as f:
+                  json.dump({
+                      "images": [{"filename": "icon-1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+                      "info": {"author": "xcode", "version": 1}
+                  }, f, indent=2)
+              with open("Assets.xcassets/Contents.json", "w") as f:
+                  json.dump({"info": {"author": "xcode", "version": 1}}, f, indent=2)
 
           info_plist = f'''<?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -730,7 +752,7 @@ jobs:
 
           private extension UIColor {{
               convenience init?(hex: String) {{
-                  var h = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+                  let h = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
                   guard h.count == 6, let val = UInt64(h, radix: 16) else {{ return nil }}
                   self.init(
                       red: CGFloat((val & 0xFF0000) >> 16) / 255.0,
@@ -744,6 +766,12 @@ jobs:
           with open("Sources/ViewController.swift", "w", encoding="utf-8") as f:
               f.write(view_controller)
 
+          sources_list = "      - path: Sources\n"
+          icon_setting = ""
+          if has_icon:
+              sources_list += "      - path: Assets.xcassets\n"
+              icon_setting = "        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon\n"
+
           project_yml = f'''name: CitByteApp
           options:
             bundleIdPrefix: com.citbyte
@@ -753,15 +781,12 @@ jobs:
               platform: iOS
               deploymentTarget: "14.0"
               sources:
-                - path: Sources
-                - path: Assets.xcassets
-              settings:
+          {sources_list}    settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: "{swift_escape(pkg_id)}"
                   INFOPLIST_FILE: Info.plist
                   SWIFT_VERSION: "5.0"
-                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-                  CODE_SIGNING_ALLOWED: "NO"
+          {icon_setting}        CODE_SIGNING_ALLOWED: "NO"
                   CODE_SIGNING_REQUIRED: "NO"
                   CODE_SIGN_IDENTITY: ""
           '''
