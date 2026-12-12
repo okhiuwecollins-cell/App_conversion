@@ -127,11 +127,15 @@ jobs:
           } | ConvertTo-Json -Compress
 
           $mainLines = @(
-            "const { app, BrowserWindow, shell } = require('electron');"
+            "const { app, BrowserWindow, shell, session } = require('electron');"
             "const APP_CONFIG = $cfg;"
+            "app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');"
             "const baseHost = (() => { try { return new URL(APP_CONFIG.url).hostname.toLowerCase(); } catch { return ''; } })();"
             "function isSameDomain(u) { try { const h = new URL(u).hostname.toLowerCase(); return baseHost && (h === baseHost || h.endsWith('.' + baseHost)); } catch { return false; } }"
             "app.whenReady().then(() => {"
+            "  const allowedPerms = new Set(['media', 'geolocation', 'notifications', 'mediaKeySystem', 'pointerLock', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'display-capture', 'openExternal']);"
+            "  session.defaultSession.setPermissionCheckHandler((wc, permission) => allowedPerms.has(permission));"
+            "  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => callback(allowedPerms.has(permission)));"
             "  const win = new BrowserWindow({ width: 1200, height: 800, title: APP_CONFIG.name, backgroundColor: APP_CONFIG.color, autoHideMenuBar: true, webPreferences: { contextIsolation: true, nodeIntegration: false } });"
             "  win.webContents.setWindowOpenHandler(({ url }) => {"
             "    if (!isSameDomain(url) || APP_CONFIG.allowAll) { shell.openExternal(url).catch(() => {}); return { action: 'deny' }; }"
@@ -181,7 +185,15 @@ jobs:
           node -e '
             const fs = require("fs");
             const safeName = (process.env.APP_NAME || "CitByte App").replace(/[\\/:*?"<>|]/g, " ").trim() || "CitByte App";
-            const macCfg = { target: ["dmg"], identity: null };
+            const macCfg = {
+              target: ["dmg"],
+              identity: null,
+              extendInfo: {
+                NSCameraUsageDescription: safeName + " requires camera access when requested.",
+                NSMicrophoneUsageDescription: safeName + " requires microphone access when requested.",
+                NSLocationWhenInUseUsageDescription: safeName + " requires location access when requested."
+              }
+            };
             if (fs.existsSync("build/icon.png")) macCfg.icon = "build/icon.png";
             const pkg = {
               name: "citbyte-mac-app",
@@ -206,9 +218,19 @@ jobs:
               color: process.env.THEME_COLOR || "#0f172a"
             });
             fs.writeFileSync("main.js", [
-              "const { app, BrowserWindow, shell } = require(\"electron\");",
+              "const { app, BrowserWindow, shell, session, systemPreferences } = require(\"electron\");",
               "const CFG = " + cfg + ";",
+              "app.commandLine.appendSwitch(\"autoplay-policy\", \"no-user-gesture-required\");",
               "app.whenReady().then(() => {",
+              "  const allowedPerms = new Set([\"media\", \"geolocation\", \"notifications\", \"mediaKeySystem\", \"pointerLock\", \"fullscreen\", \"clipboard-read\", \"clipboard-sanitized-write\", \"display-capture\", \"openExternal\"]);",
+              "  session.defaultSession.setPermissionCheckHandler((wc, permission) => allowedPerms.has(permission));",
+              "  session.defaultSession.setPermissionRequestHandler(async (wc, permission, callback) => {",
+              "    if (!allowedPerms.has(permission)) return callback(false);",
+              "    if (permission === \"media\" && process.platform === \"darwin\") {",
+              "      try { await systemPreferences.askForMediaAccess(\"camera\"); await systemPreferences.askForMediaAccess(\"microphone\"); } catch (e) {}",
+              "    }",
+              "    callback(true);",
+              "  });",
               "  const win = new BrowserWindow({ width: 1200, height: 800, title: CFG.name, backgroundColor: CFG.color, webPreferences: { contextIsolation: true, nodeIntegration: false } });",
               "  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url).catch(() => {}); return { action: \"deny\" }; });",
               "  win.webContents.on(\"will-navigate\", (e, url) => { if (!url.startsWith(\"http://\") && !url.startsWith(\"https://\")) { e.preventDefault(); shell.openExternal(url).catch(() => {}); } });",
@@ -242,7 +264,6 @@ jobs:
     steps:
       - name: Configure Java 17, Android SDK & Gradle 8.5
         run: |
-          # 1. Select Java 17 (pre-installed on Ubuntu runners, fallback to apt)
           J17="${JAVA_HOME_17_X64:-}"
           if [ -z "$J17" ] || [ ! -d "$J17" ]; then
             J17=$(find /usr/lib/jvm -maxdepth 2 -type d -name "*17*" 2>/dev/null | head -n 1 || true)
@@ -257,7 +278,6 @@ jobs:
           export PATH="$J17/bin:$PATH"
           java -version
 
-          # 2. Configure Android SDK (API 34 + Build-Tools 34.0.0)
           SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           if [ ! -d "$SDK_DIR/platforms/android-34" ] || [ ! -d "$SDK_DIR/build-tools/34.0.0" ]; then
             mkdir -p "$HOME/android-sdk/cmdline-tools"
@@ -269,7 +289,6 @@ jobs:
             yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
           fi
 
-          # Ensure SDK licenses are present and writable
           if [ -w "$SDK_DIR" ]; then
             mkdir -p "$SDK_DIR/licenses"
           else
@@ -281,7 +300,6 @@ jobs:
           echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
 
-          # 3. Install exact Gradle 8.5 (matches AGP 8.2.2)
           curl -fsSL https://services.gradle.org/distributions/gradle-8.5-bin.zip -o /tmp/gradle-8.5.zip
           unzip -q /tmp/gradle-8.5.zip -d /tmp
           echo "/tmp/gradle-8.5/bin" >> $GITHUB_PATH
@@ -388,7 +406,7 @@ jobs:
           EOF
 
           python3 - << 'PY'
-          import os, html, urllib.parse
+          import os, urllib.parse
 
           def kt_escape(s):
               return s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
@@ -425,6 +443,18 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET" />
             <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+            <uses-permission android:name="android.permission.CAMERA" />
+            <uses-permission android:name="android.permission.RECORD_AUDIO" />
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+            <uses-permission android:name="android.permission.VIBRATE" />
+
+            <uses-feature android:name="android.hardware.camera" android:required="false" />
+            <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+            <uses-feature android:name="android.hardware.microphone" android:required="false" />
+            <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
             <queries>
               <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="https" /></intent>
               <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="http" /></intent>
@@ -437,8 +467,8 @@ jobs:
               <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="mailto" /></intent>
               <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="sms" /></intent>
             </queries>
-            <application android:allowBackup="true" android:label="@string/app_name" {icon_attr} android:usesCleartextTraffic="true" android:theme="@style/Theme.AppCompat.Light.NoActionBar">
-              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+            <application android:allowBackup="true" android:label="@string/app_name" {icon_attr} android:usesCleartextTraffic="true" android:hardwareAccelerated="true" android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN" />
                   <category android:name="android.intent.category.LAUNCHER" />
@@ -449,14 +479,19 @@ jobs:
           ''')
 
           kt = f'''package app.citbyte.wrapper
+          import android.Manifest
           import android.annotation.SuppressLint
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.graphics.Color
           import android.net.Uri
           import android.os.Bundle
+          import android.view.ViewGroup
           import android.webkit.*
           import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
           import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 
           class MainActivity : AppCompatActivity() {{
@@ -464,20 +499,141 @@ jobs:
             private val baseHost = "{kt_escape(parsed_host)}"
             private val allowAllLinks = {allow_all}
 
+            private var pendingPermissionRequest: PermissionRequest? = null
+            private var pendingGeoOrigin: String? = null
+            private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+            private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+            private val permissionLauncher = registerForActivityResult(
+              ActivityResultContracts.RequestMultiplePermissions()
+            ) {{ grants ->
+              pendingPermissionRequest?.let {{ req ->
+                val granted = mutableListOf<String>()
+                for (res in (req.resources ?: emptyArray())) {{
+                  when (res) {{
+                    PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {{
+                      if (hasPerm(Manifest.permission.CAMERA) || grants[Manifest.permission.CAMERA] == true) granted.add(res)
+                    }}
+                    PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {{
+                      if (hasPerm(Manifest.permission.RECORD_AUDIO) || grants[Manifest.permission.RECORD_AUDIO] == true) granted.add(res)
+                    }}
+                    else -> granted.add(res)
+                  }}
+                }}
+                if (granted.isNotEmpty()) req.grant(granted.toTypedArray()) else req.deny()
+                pendingPermissionRequest = null
+              }}
+
+              pendingGeoCallback?.let {{ cb ->
+                val locOk = hasPerm(Manifest.permission.ACCESS_FINE_LOCATION) ||
+                  hasPerm(Manifest.permission.ACCESS_COARSE_LOCATION) ||
+                  grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                  grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+                cb.invoke(pendingGeoOrigin, locOk, false)
+                pendingGeoOrigin = null
+                pendingGeoCallback = null
+              }}
+            }}
+
+            private val fileChooserLauncher = registerForActivityResult(
+              ActivityResultContracts.StartActivityForResult()
+            ) {{ result ->
+              val cb = filePathCallback
+              filePathCallback = null
+              if (cb == null) return@registerForActivityResult
+              val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+              cb.onReceiveValue(uris)
+            }}
+
+            private fun hasPerm(perm: String): Boolean =
+              ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+
             @SuppressLint("SetJavaScriptEnabled")
             override fun onCreate(savedInstanceState: Bundle?) {{
               super.onCreate(savedInstanceState)
               try {{ window.statusBarColor = Color.parseColor("{kt_escape(color)}") }} catch (_: Exception) {{}}
-              val swipe = SwipeRefreshLayout(this).apply {{ isEnabled = {pull_enabled} }}
+
+              val swipe = SwipeRefreshLayout(this).apply {{
+                isEnabled = {pull_enabled}
+                fitsSystemWindows = true
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+              }}
+
               webView = WebView(this).apply {{
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                settings.setGeolocationEnabled(true)
+                settings.mediaPlaybackRequiresUserGesture = false
                 settings.allowFileAccess = true
+                settings.allowContentAccess = true
                 settings.javaScriptCanOpenWindowsAutomatically = true
                 settings.setSupportMultipleWindows(false)
+                settings.builtInZoomControls = false
+                settings.displayZoomControls = false
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                webChromeClient = WebChromeClient()
+
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+
+                webChromeClient = object : WebChromeClient() {{
+                  override fun onPermissionRequest(request: PermissionRequest?) {{
+                    if (request == null) return
+                    runOnUiThread {{
+                      val needed = mutableListOf<String>()
+                      val resources = request.resources ?: emptyArray()
+                      if (resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) && !hasPerm(Manifest.permission.CAMERA)) {{
+                        needed.add(Manifest.permission.CAMERA)
+                      }}
+                      if (resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) && !hasPerm(Manifest.permission.RECORD_AUDIO)) {{
+                        needed.add(Manifest.permission.RECORD_AUDIO)
+                      }}
+                      if (needed.isEmpty()) {{
+                        request.grant(resources)
+                      }} else {{
+                        pendingPermissionRequest?.deny()
+                        pendingPermissionRequest = request
+                        permissionLauncher.launch(needed.toTypedArray())
+                      }}
+                    }}
+                  }}
+
+                  override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {{
+                    if (callback == null) return
+                    if (hasPerm(Manifest.permission.ACCESS_FINE_LOCATION) || hasPerm(Manifest.permission.ACCESS_COARSE_LOCATION)) {{
+                      callback.invoke(origin, true, false)
+                    }} else {{
+                      pendingGeoCallback?.invoke(pendingGeoOrigin, false, false)
+                      pendingGeoOrigin = origin
+                      pendingGeoCallback = callback
+                      permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                    }}
+                  }}
+
+                  override fun onShowFileChooser(
+                    view: WebView?,
+                    filePathCb: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                  ): Boolean {{
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = filePathCb
+                    return try {{
+                      val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {{
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                      }}
+                      fileChooserLauncher.launch(intent)
+                      true
+                    }} catch (_: Exception) {{
+                      filePathCallback = null
+                      false
+                    }}
+                  }}
+                }}
+
                 webViewClient = object : WebViewClient() {{
                   override fun shouldOverrideUrlLoading(view: WebView?, req: WebResourceRequest?): Boolean {{
                     val uri = req?.url ?: return false
@@ -510,9 +666,21 @@ jobs:
                 }}
                 loadUrl("{kt_escape(target_url)}")
               }}
+
+              swipe.setOnChildScrollUpCallback {{ _, _ -> webView.scrollY > 0 }}
               swipe.setOnRefreshListener {{ webView.reload(); swipe.isRefreshing = false }}
               swipe.addView(webView)
               setContentView(swipe)
+
+              val startupPerms = arrayOf(
+                Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+              ).filter {{ !hasPerm(it) }}
+              if (startupPerms.isNotEmpty()) {{
+                permissionLauncher.launch(startupPerms.toTypedArray())
+              }}
 
               onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {{
                 override fun handleOnBackPressed() {{
@@ -598,12 +766,13 @@ jobs:
               with open("Assets.xcassets/Contents.json", "w") as f:
                   json.dump({"info": {"author": "xcode", "version": 1}}, f, indent=2)
 
+          escaped_name = html.escape(app_name)
           info_plist = f'''<?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
             <key>CFBundleDevelopmentRegion</key><string>$(DEVELOPMENT_LANGUAGE)</string>
-            <key>CFBundleDisplayName</key><string>{html.escape(app_name)}</string>
+            <key>CFBundleDisplayName</key><string>{escaped_name}</string>
             <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
             <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -620,6 +789,11 @@ jobs:
               <string>UIInterfaceOrientationLandscapeLeft</string>
               <string>UIInterfaceOrientationLandscapeRight</string>
             </array>
+            <key>NSCameraUsageDescription</key><string>{escaped_name} uses your camera when requested by the app.</string>
+            <key>NSMicrophoneUsageDescription</key><string>{escaped_name} uses your microphone when requested by the app.</string>
+            <key>NSLocationWhenInUseUsageDescription</key><string>{escaped_name} uses your location when requested by the app.</string>
+            <key>NSPhotoLibraryUsageDescription</key><string>{escaped_name} accesses your photo library for file uploads.</string>
+            <key>NSPhotoLibraryAddUsageDescription</key><string>{escaped_name} saves images when requested.</string>
             <key>NSAppTransportSecurity</key>
             <dict>
               <key>NSAllowsArbitraryLoads</key><true/>
@@ -667,9 +841,11 @@ jobs:
 
           view_controller = f'''import UIKit
           import WebKit
+          import CoreLocation
 
           final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {{
               private var webView: WKWebView!
+              private let locationManager = CLLocationManager()
               private let baseHost = "{swift_escape(parsed_host)}"
               private let allowAllLinks = {allow_all}
               private let pullRefreshEnabled = {pull_enabled}
@@ -677,6 +853,7 @@ jobs:
               override func viewDidLoad() {{
                   super.viewDidLoad()
                   view.backgroundColor = UIColor(hex: "{swift_escape(color_hex)}") ?? .systemBackground
+                  locationManager.requestWhenInUseAuthorization()
 
                   let config = WKWebViewConfiguration()
                   config.allowsInlineMediaPlayback = true
@@ -710,6 +887,11 @@ jobs:
               @objc private func handleRefresh(_ sender: UIRefreshControl) {{
                   webView.reload()
                   DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {{ sender.endRefreshing() }}
+              }}
+
+              @available(iOS 15.0, *)
+              func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {{
+                  decisionHandler(.grant)
               }}
 
               func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {{
@@ -746,6 +928,21 @@ jobs:
               func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {{
                   let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
                   alert.addAction(UIAlertAction(title: "OK", style: .default) {{ _ in completionHandler() }})
+                  present(alert, animated: true)
+              }}
+
+              func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {{
+                  let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) {{ _ in completionHandler(false) }})
+                  alert.addAction(UIAlertAction(title: "OK", style: .default) {{ _ in completionHandler(true) }})
+                  present(alert, animated: true)
+              }}
+
+              func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {{
+                  let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+                  alert.addTextField {{ tf in tf.text = defaultText }}
+                  alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) {{ _ in completionHandler(nil) }})
+                  alert.addAction(UIAlertAction(title: "OK", style: .default) {{ _ in completionHandler(alert.textFields?.first?.text) }})
                   present(alert, animated: true)
               }}
           }}
