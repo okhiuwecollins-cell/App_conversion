@@ -487,6 +487,7 @@ jobs:
           import android.graphics.Color
           import android.net.ConnectivityManager
           import android.net.Network
+          import android.net.NetworkCapabilities
           import android.net.Uri
           import android.os.Bundle
           import android.os.Handler
@@ -509,6 +510,7 @@ jobs:
 
           class MainActivity : AppCompatActivity() {{
             private lateinit var webView: WebView
+            private lateinit var offlineBanner: TextView
             private lateinit var offlineLoaderView: LinearLayout
             private lateinit var offlineStatusText: TextView
             private val baseHost = "{kt_escape(parsed_host)}"
@@ -516,7 +518,9 @@ jobs:
             private val allowAllLinks = {allow_all}
             private val pullToRefreshEnabled = {pull_enabled}
 
+            @Volatile private var innerPageAtTop: Boolean = true
             private var isShowingOfflineLoader = false
+            private var offlineCacheAttempted = false
             private var lastFailedUrl: String? = null
             private var lastBackPressedTime: Long = 0L
             private var lastToastTime: Long = 0L
@@ -574,6 +578,43 @@ jobs:
             private fun hasPerm(perm: String): Boolean =
               ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
 
+            private fun isNetworkConnected(): Boolean {{
+              val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+              val net = cm.activeNetwork ?: return false
+              val caps = cm.getNetworkCapabilities(net) ?: return false
+              return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }}
+
+            private fun injectScrollGuard() {{
+              val js = """
+                (function() {{
+                  if (window.__cbScrollGuardInstalled) return;
+                  window.__cbScrollGuardInstalled = true;
+                  function checkTop(target) {{
+                    if (window.scrollY > 4 || (document.documentElement && document.documentElement.scrollTop > 4) || (document.body && document.body.scrollTop > 4)) {{
+                      return false;
+                    }}
+                    var el = target;
+                    while (el && el !== document.body && el !== document.documentElement) {{
+                      if (el.scrollTop && el.scrollTop > 4) return false;
+                      el = el.parentElement;
+                    }}
+                    return true;
+                  }}
+                  document.addEventListener('touchstart', function(e) {{
+                    try {{ window.CitByteBridge.setAtTop(checkTop(e.target)); }} catch(err) {{}}
+                  }}, {{ passive: true }});
+                  document.addEventListener('touchmove', function(e) {{
+                    try {{ window.CitByteBridge.setAtTop(checkTop(e.target)); }} catch(err) {{}}
+                  }}, {{ passive: true }});
+                  window.addEventListener('scroll', function() {{
+                    try {{ window.CitByteBridge.setAtTop(checkTop(null)); }} catch(err) {{}}
+                  }}, {{ passive: true }});
+                }})();
+              """.trimIndent()
+              webView.evaluateJavascript(js, null)
+            }}
+
             private fun recordVisitedUrl(url: String?) {{
               val clean = url?.trim() ?: return
               if (clean.isEmpty() || clean == "about:blank" || clean.startsWith("data:")) return
@@ -583,19 +624,30 @@ jobs:
               }}
             }}
 
+            private fun showOfflineBanner(show: Boolean) {{
+              runOnUiThread {{
+                offlineBanner.visibility = if (show) View.VISIBLE else View.GONE
+              }}
+            }}
+
             private fun showOfflineLoader(failedUrl: String?) {{
               if (!failedUrl.isNullOrBlank() && failedUrl != "about:blank") {{
                 lastFailedUrl = failedUrl
               }}
               isShowingOfflineLoader = true
+              showOfflineBanner(true)
               runOnUiThread {{
-                offlineStatusText.text = "No network connection. Loading offline state & waiting to reconnect..."
+                offlineStatusText.text = "No network connection. Waiting to reconnect..."
                 offlineLoaderView.visibility = View.VISIBLE
-                try {{ webView.loadUrl("about:blank") }} catch (_: Exception) {{}}
               }}
             }}
 
             private fun hideOfflineLoaderAndReload() {{
+              offlineCacheAttempted = false
+              showOfflineBanner(false)
+              if (::webView.isInitialized) {{
+                webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
+              }}
               if (!isShowingOfflineLoader) return
               isShowingOfflineLoader = false
               val target = lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl
@@ -615,11 +667,13 @@ jobs:
                   }}
                   override fun onLost(network: Network) {{
                     mainHandler.postDelayed({{
-                      if (cm.activeNetwork == null) {{
-                        val current = if (::webView.isInitialized) webView.url else null
-                        showOfflineLoader(current ?: lastFailedUrl ?: startUrl)
+                      if (!isNetworkConnected()) {{
+                        if (::webView.isInitialized) {{
+                          webView.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                        }}
+                        showOfflineBanner(true)
                       }}
-                    }}, 600)
+                    }}, 500)
                   }}
                 }}
                 networkCallback = cb
@@ -627,7 +681,7 @@ jobs:
               }} catch (_: Exception) {{}}
             }}
 
-            @SuppressLint("SetJavaScriptEnabled")
+            @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
             override fun onCreate(savedInstanceState: Bundle?) {{
               super.onCreate(savedInstanceState)
               try {{ window.statusBarColor = Color.parseColor("{kt_escape(color)}") }} catch (_: Exception) {{}}
@@ -635,8 +689,23 @@ jobs:
               val swipe = SwipeRefreshLayout(this).apply {{
                 isEnabled = {pull_enabled}
                 fitsSystemWindows = true
-                setDistanceToTriggerSync(240)
-                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                setDistanceToTriggerSync(320)
+                setSlingshotDistance(320)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+              }}
+
+              offlineBanner = TextView(this).apply {{
+                text = "Offline Mode — Showing cached HTML frontend (backend paused)"
+                textSize = 12f
+                setTextColor(Color.parseColor("#fef3c7"))
+                setBackgroundColor(Color.parseColor("#78350f"))
+                gravity = Gravity.CENTER
+                setPadding(16, 12, 16, 12)
+                visibility = if (isNetworkConnected()) View.GONE else View.VISIBLE
+                layoutParams = LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT
+                )
               }}
 
               webView = WebView(this).apply {{
@@ -645,7 +714,7 @@ jobs:
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true
-                settings.cacheMode = WebSettings.LOAD_DEFAULT
+                settings.cacheMode = if (isNetworkConnected()) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_CACHE_ELSE_NETWORK
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
                 settings.setGeolocationEnabled(true)
@@ -657,6 +726,13 @@ jobs:
                 settings.builtInZoomControls = false
                 settings.displayZoomControls = false
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+
+                addJavascriptInterface(object {{
+                  @JavascriptInterface
+                  fun setAtTop(atTop: Boolean) {{
+                    innerPageAtTop = atTop
+                  }}
+                }}, "CitByteBridge")
 
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -724,6 +800,7 @@ jobs:
 
                   override fun onPageFinished(view: WebView?, url: String?) {{
                     super.onPageFinished(view, url)
+                    injectScrollGuard()
                     if (!url.isNullOrBlank() && url != "about:blank" && !isShowingOfflineLoader) {{
                       recordVisitedUrl(url)
                       offlineLoaderView.visibility = View.GONE
@@ -733,13 +810,28 @@ jobs:
                   override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {{
                     super.onReceivedError(view, request, error)
                     if (request?.isForMainFrame == true) {{
-                      showOfflineLoader(request.url?.toString())
+                      val failed = request.url?.toString()
+                      if (!isNetworkConnected() && !offlineCacheAttempted && !failed.isNullOrBlank()) {{
+                        offlineCacheAttempted = true
+                        showOfflineBanner(true)
+                        view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                        view?.loadUrl(failed)
+                        return
+                      }}
+                      showOfflineLoader(failed)
                     }}
                   }}
 
                   @Suppress("DEPRECATION")
                   override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {{
                     super.onReceivedError(view, errorCode, description, failingUrl)
+                    if (!isNetworkConnected() && !offlineCacheAttempted && !failingUrl.isNullOrBlank()) {{
+                      offlineCacheAttempted = true
+                      showOfflineBanner(true)
+                      view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                      view?.loadUrl(failingUrl)
+                      return
+                    }}
                     showOfflineLoader(failingUrl)
                   }}
 
@@ -748,6 +840,7 @@ jobs:
                     val urlStr = uri.toString()
                     val scheme = (uri.scheme ?: "").lowercase()
                     val host = (uri.host ?: "").lowercase()
+                    offlineCacheAttempted = false
 
                     if (scheme != "http" && scheme != "https") {{
                       if (scheme == "intent") {{
@@ -769,6 +862,11 @@ jobs:
                     if (!isSameHost && allowAllLinks) {{
                       return try {{ startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(urlStr))); true }} catch (_: Exception) {{ false }}
                     }}
+
+                    if (!isNetworkConnected()) {{
+                      view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                      showOfflineBanner(true)
+                    }}
                     return false
                   }}
                 }}
@@ -777,10 +875,12 @@ jobs:
               }}
 
               swipe.setOnChildScrollUpCallback {{ _, _ ->
-                isShowingOfflineLoader || webView.scrollY > 0
+                !pullToRefreshEnabled || isShowingOfflineLoader || webView.scrollY > 4 || !innerPageAtTop
               }}
               swipe.setOnRefreshListener {{
-                if (pullToRefreshEnabled && !isShowingOfflineLoader && webView.scrollY <= 0) {{
+                if (pullToRefreshEnabled && !isShowingOfflineLoader && webView.scrollY <= 4 && innerPageAtTop && isNetworkConnected()) {{
+                  offlineCacheAttempted = false
+                  webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
                   webView.reload()
                 }}
                 swipe.isRefreshing = false
@@ -833,9 +933,11 @@ jobs:
                 setBackgroundColor(Color.parseColor("#10b981"))
                 setTextColor(Color.parseColor("#052e16"))
                 setOnClickListener {{
+                  offlineCacheAttempted = false
                   offlineStatusText.text = "Reconnecting..."
                   isShowingOfflineLoader = false
                   offlineLoaderView.visibility = View.GONE
+                  webView.settings.cacheMode = if (isNetworkConnected()) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_CACHE_ELSE_NETWORK
                   webView.loadUrl(lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl)
                 }}
               }}
@@ -845,10 +947,20 @@ jobs:
               offlineLoaderView.addView(offlineStatusText)
               offlineLoaderView.addView(retryBtn)
 
+              val mainCol = LinearLayout(this).apply {{
+                orientation = LinearLayout.VERTICAL
+                layoutParams = FrameLayout.LayoutParams(
+                  FrameLayout.LayoutParams.MATCH_PARENT,
+                  FrameLayout.LayoutParams.MATCH_PARENT
+                )
+              }}
+              mainCol.addView(offlineBanner)
+              mainCol.addView(swipe)
+
               val rootContainer = FrameLayout(this).apply {{
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
               }}
-              rootContainer.addView(swipe)
+              rootContainer.addView(mainCol)
               rootContainer.addView(offlineLoaderView)
               setContentView(rootContainer)
 
