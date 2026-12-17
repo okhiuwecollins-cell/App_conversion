@@ -481,13 +481,26 @@ jobs:
           kt = f'''package app.citbyte.wrapper
           import android.Manifest
           import android.annotation.SuppressLint
+          import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.graphics.Color
+          import android.net.ConnectivityManager
+          import android.net.Network
           import android.net.Uri
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
           import android.view.ViewGroup
           import android.webkit.*
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.TextView
+          import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
@@ -496,8 +509,21 @@ jobs:
 
           class MainActivity : AppCompatActivity() {{
             private lateinit var webView: WebView
+            private lateinit var offlineLoaderView: LinearLayout
+            private lateinit var offlineStatusText: TextView
             private val baseHost = "{kt_escape(parsed_host)}"
+            private val startUrl = "{kt_escape(target_url)}"
             private val allowAllLinks = {allow_all}
+            private val pullToRefreshEnabled = {pull_enabled}
+
+            private var isShowingOfflineLoader = false
+            private var lastFailedUrl: String? = null
+            private var lastBackPressedTime: Long = 0L
+            private var lastToastTime: Long = 0L
+            private val visitedPages = ArrayDeque<String>()
+            private val mainHandler = Handler(Looper.getMainLooper())
+            private var connectivityManager: ConnectivityManager? = null
+            private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
             private var pendingPermissionRequest: PermissionRequest? = null
             private var pendingGeoOrigin: String? = null
@@ -548,6 +574,59 @@ jobs:
             private fun hasPerm(perm: String): Boolean =
               ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
 
+            private fun recordVisitedUrl(url: String?) {{
+              val clean = url?.trim() ?: return
+              if (clean.isEmpty() || clean == "about:blank" || clean.startsWith("data:")) return
+              if (visitedPages.lastOrNull() != clean) {{
+                visitedPages.addLast(clean)
+                if (visitedPages.size > 40) visitedPages.removeFirst()
+              }}
+            }}
+
+            private fun showOfflineLoader(failedUrl: String?) {{
+              if (!failedUrl.isNullOrBlank() && failedUrl != "about:blank") {{
+                lastFailedUrl = failedUrl
+              }}
+              isShowingOfflineLoader = true
+              runOnUiThread {{
+                offlineStatusText.text = "No network connection. Loading offline state & waiting to reconnect..."
+                offlineLoaderView.visibility = View.VISIBLE
+                try {{ webView.loadUrl("about:blank") }} catch (_: Exception) {{}}
+              }}
+            }}
+
+            private fun hideOfflineLoaderAndReload() {{
+              if (!isShowingOfflineLoader) return
+              isShowingOfflineLoader = false
+              val target = lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl
+              runOnUiThread {{
+                offlineLoaderView.visibility = View.GONE
+                webView.loadUrl(target)
+              }}
+            }}
+
+            private fun registerNetworkWatcher() {{
+              try {{
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+                connectivityManager = cm
+                val cb = object : ConnectivityManager.NetworkCallback() {{
+                  override fun onAvailable(network: Network) {{
+                    mainHandler.postDelayed({{ hideOfflineLoaderAndReload() }}, 400)
+                  }}
+                  override fun onLost(network: Network) {{
+                    mainHandler.postDelayed({{
+                      if (cm.activeNetwork == null) {{
+                        val current = if (::webView.isInitialized) webView.url else null
+                        showOfflineLoader(current ?: lastFailedUrl ?: startUrl)
+                      }}
+                    }}, 600)
+                  }}
+                }}
+                networkCallback = cb
+                cm.registerDefaultNetworkCallback(cb)
+              }} catch (_: Exception) {{}}
+            }}
+
             @SuppressLint("SetJavaScriptEnabled")
             override fun onCreate(savedInstanceState: Bundle?) {{
               super.onCreate(savedInstanceState)
@@ -556,14 +635,17 @@ jobs:
               val swipe = SwipeRefreshLayout(this).apply {{
                 isEnabled = {pull_enabled}
                 fitsSystemWindows = true
+                setDistanceToTriggerSync(240)
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
               }}
 
               webView = WebView(this).apply {{
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                overScrollMode = View.OVER_SCROLL_NEVER
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true
+                settings.cacheMode = WebSettings.LOAD_DEFAULT
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
                 settings.setGeolocationEnabled(true)
@@ -635,6 +717,32 @@ jobs:
                 }}
 
                 webViewClient = object : WebViewClient() {{
+                  override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {{
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!isReload) recordVisitedUrl(url)
+                  }}
+
+                  override fun onPageFinished(view: WebView?, url: String?) {{
+                    super.onPageFinished(view, url)
+                    if (!url.isNullOrBlank() && url != "about:blank" && !isShowingOfflineLoader) {{
+                      recordVisitedUrl(url)
+                      offlineLoaderView.visibility = View.GONE
+                    }}
+                  }}
+
+                  override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {{
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) {{
+                      showOfflineLoader(request.url?.toString())
+                    }}
+                  }}
+
+                  @Suppress("DEPRECATION")
+                  override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {{
+                    super.onReceivedError(view, errorCode, description, failingUrl)
+                    showOfflineLoader(failingUrl)
+                  }}
+
                   override fun shouldOverrideUrlLoading(view: WebView?, req: WebResourceRequest?): Boolean {{
                     val uri = req?.url ?: return false
                     val urlStr = uri.toString()
@@ -664,13 +772,87 @@ jobs:
                     return false
                   }}
                 }}
-                loadUrl("{kt_escape(target_url)}")
+                recordVisitedUrl(startUrl)
+                loadUrl(startUrl)
               }}
 
-              swipe.setOnChildScrollUpCallback {{ _, _ -> webView.scrollY > 0 }}
-              swipe.setOnRefreshListener {{ webView.reload(); swipe.isRefreshing = false }}
+              swipe.setOnChildScrollUpCallback {{ _, _ ->
+                isShowingOfflineLoader || webView.scrollY > 0
+              }}
+              swipe.setOnRefreshListener {{
+                if (pullToRefreshEnabled && !isShowingOfflineLoader && webView.scrollY <= 0) {{
+                  webView.reload()
+                }}
+                swipe.isRefreshing = false
+              }}
               swipe.addView(webView)
-              setContentView(swipe)
+
+              offlineLoaderView = LinearLayout(this).apply {{
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                setBackgroundColor(Color.parseColor("#0f172a"))
+                setPadding(48, 48, 48, 48)
+                layoutParams = FrameLayout.LayoutParams(
+                  FrameLayout.LayoutParams.MATCH_PARENT,
+                  FrameLayout.LayoutParams.MATCH_PARENT
+                )
+              }}
+
+              val spinner = ProgressBar(this).apply {{
+                isIndeterminate = true
+                layoutParams = LinearLayout.LayoutParams(120, 120).apply {{
+                  bottomMargin = 32
+                }}
+              }}
+
+              val offlineTitle = TextView(this).apply {{
+                text = "Offline Loader"
+                textSize = 20f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                  LinearLayout.LayoutParams.WRAP_CONTENT,
+                  LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {{ bottomMargin = 12 }}
+              }}
+
+              offlineStatusText = TextView(this).apply {{
+                text = "No network connection. Waiting for connection..."
+                textSize = 14f
+                setTextColor(Color.parseColor("#cbd5e1"))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                  LinearLayout.LayoutParams.WRAP_CONTENT,
+                  LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {{ bottomMargin = 28 }}
+              }}
+
+              val retryBtn = Button(this).apply {{
+                text = "Retry Connection"
+                setBackgroundColor(Color.parseColor("#10b981"))
+                setTextColor(Color.parseColor("#052e16"))
+                setOnClickListener {{
+                  offlineStatusText.text = "Reconnecting..."
+                  isShowingOfflineLoader = false
+                  offlineLoaderView.visibility = View.GONE
+                  webView.loadUrl(lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl)
+                }}
+              }}
+
+              offlineLoaderView.addView(spinner)
+              offlineLoaderView.addView(offlineTitle)
+              offlineLoaderView.addView(offlineStatusText)
+              offlineLoaderView.addView(retryBtn)
+
+              val rootContainer = FrameLayout(this).apply {{
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+              }}
+              rootContainer.addView(swipe)
+              rootContainer.addView(offlineLoaderView)
+              setContentView(rootContainer)
+
+              registerNetworkWatcher()
 
               val startupPerms = arrayOf(
                 Manifest.permission.CAMERA,
@@ -684,12 +866,43 @@ jobs:
 
               onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {{
                 override fun handleOnBackPressed() {{
-                  if (::webView.isInitialized && webView.canGoBack()) webView.goBack() else {{
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                  if (!::webView.isInitialized) return
+                  if (isShowingOfflineLoader) {{
+                    isShowingOfflineLoader = false
+                    offlineLoaderView.visibility = View.GONE
+                  }}
+                  if (webView.canGoBack()) {{
+                    if (visitedPages.size > 1) visitedPages.removeLast()
+                    webView.goBack()
+                    return
+                  }}
+                  if (visitedPages.size > 1) {{
+                    visitedPages.removeLast()
+                    val previousPage = visitedPages.lastOrNull()
+                    if (!previousPage.isNullOrBlank()) {{
+                      webView.loadUrl(previousPage)
+                      return
+                    }}
+                  }}
+                  val now = System.currentTimeMillis()
+                  if (now - lastBackPressedTime <= 2000L) {{
+                    finishAffinity()
+                  }} else {{
+                    lastBackPressedTime = now
+                    if (now - lastToastTime > 1200L) {{
+                      lastToastTime = now
+                      Toast.makeText(this@MainActivity, "Click twice to exit", Toast.LENGTH_SHORT).show()
+                    }}
                   }}
                 }}
               }})
+            }}
+
+            override fun onDestroy() {{
+              try {{
+                networkCallback?.let {{ connectivityManager?.unregisterNetworkCallback(it) }}
+              }} catch (_: Exception) {{}}
+              super.onDestroy()
             }}
           }}
           '''
@@ -985,14 +1198,14 @@ jobs:
                   SWIFT_VERSION: "5.0"
           {icon_setting}        CODE_SIGNING_ALLOWED: "NO"
                   CODE_SIGNING_REQUIRED: "NO"
-                  CODE_SIGN_IDENTITY: ""
+                  CODE_SIGNING_IDENTITY: ""
           '''
           with open("project.yml", "w", encoding="utf-8") as f:
               f.write(project_yml)
           IOSPY
 
           xcodegen generate
-          xcodebuild -project CitByteApp.xcodeproj -scheme CitByteApp -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" clean build
+          xcodebuild -project CitByteApp.xcodeproj -scheme CitByteApp -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" clean build
           mkdir -p Payload dist
           cp -R build/Build/Products/Release-iphoneos/*.app Payload/
           SAFE_SLUG=$(echo "$APP_NAME" | tr -cd '[:alnum:]_-' | tr '[:upper:]' '[:lower:]')
