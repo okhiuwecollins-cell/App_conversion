@@ -507,6 +507,9 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.content.ContextCompat
           import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+          import org.json.JSONObject
+          import java.io.File
+          import java.security.MessageDigest
 
           class MainActivity : AppCompatActivity() {{
             private lateinit var webView: WebView
@@ -520,7 +523,7 @@ jobs:
 
             @Volatile private var innerPageAtTop: Boolean = true
             private var isShowingOfflineLoader = false
-            private var offlineCacheAttempted = false
+            private var isShowingSavedOfflineHtml = false
             private var lastFailedUrl: String? = null
             private var lastBackPressedTime: Long = 0L
             private var lastToastTime: Long = 0L
@@ -585,6 +588,97 @@ jobs:
               return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             }}
 
+            private fun sha256Hex(input: String): String {{
+              val md = MessageDigest.getInstance("SHA-256")
+              return md.digest(input.toByteArray(Charsets.UTF_8)).joinToString("") {{ "%02x".format(it) }}
+            }}
+
+            private fun getOfflineHtmlDir(): File {{
+              val dir = File(filesDir, "offline_html_cache")
+              if (!dir.exists()) dir.mkdirs()
+              return dir
+            }}
+
+            private fun getUrlIndexFile(): File = File(getOfflineHtmlDir(), "url_index.json")
+
+            private fun saveVisitedUrlIndex(url: String) {{
+              try {{
+                val idxFile = getUrlIndexFile()
+                val obj = if (idxFile.exists()) JSONObject(idxFile.readText(Charsets.UTF_8)) else JSONObject()
+                obj.put(sha256Hex(url), url)
+                idxFile.writeText(obj.toString(), Charsets.UTF_8)
+              }} catch (_: Exception) {{}}
+            }}
+
+            private fun findSavedHtmlForUrl(url: String?): File? {{
+              val clean = url?.trim() ?: return null
+              if (clean.isEmpty() || clean == "about:blank" || clean.startsWith("file://")) return null
+              val direct = File(getOfflineHtmlDir(), sha256Hex(clean) + ".html")
+              if (direct.exists() && direct.length() > 64) return direct
+
+              val noQuery = clean.substringBefore("?")
+              if (noQuery.isNotEmpty() && noQuery != clean) {{
+                val f2 = File(getOfflineHtmlDir(), sha256Hex(noQuery) + ".html")
+                if (f2.exists() && f2.length() > 64) return f2
+              }}
+
+              try {{
+                val idxFile = getUrlIndexFile()
+                if (idxFile.exists()) {{
+                  val obj = JSONObject(idxFile.readText(Charsets.UTF_8))
+                  val keys = obj.keys()
+                  while (keys.hasNext()) {{
+                    val k = keys.next()
+                    val candidateUrl = obj.optString(k, "")
+                    if (candidateUrl.isNotEmpty() && (candidateUrl.substringBefore("?") == noQuery || candidateUrl == clean)) {{
+                      val f3 = File(getOfflineHtmlDir(), k + ".html")
+                      if (f3.exists() && f3.length() > 64) return f3
+                    }}
+                  }}
+                }}
+              }} catch (_: Exception) {{}}
+
+              val startFile = File(getOfflineHtmlDir(), sha256Hex(startUrl) + ".html")
+              return if (startFile.exists() && startFile.length() > 64) startFile else null
+            }}
+
+            private fun captureAndSavePageHtml(url: String) {{
+              if (!::webView.isInitialized || isShowingSavedOfflineHtml || !isNetworkConnected()) return
+              if (url.isBlank() || url == "about:blank" || url.startsWith("file://")) return
+              saveVisitedUrlIndex(url)
+              val js = """
+                (function() {{
+                  try {{
+                    var doc = document.documentElement ? document.documentElement.outerHTML : '';
+                    if (!doc || doc.length < 80) return;
+                    var baseTag = '<base href="' + location.href.replace(/"/g, '&quot;') + '">';
+                    var html = doc;
+                    if (/<head[^>]*>/i.test(html)) {{
+                      html = html.replace(/<head([^>]*)>/i, '<head$1>' + baseTag);
+                    }} else {{
+                      html = '<head>' + baseTag + '</head>' + html;
+                    }}
+                    window.CitByteBridge.saveOfflineHtml(location.href, html);
+                  }} catch(e) {{}}
+                }})();
+              """.trimIndent()
+              webView.evaluateJavascript(js, null)
+            }}
+
+            private fun renderSavedOfflineHtml(requestedUrl: String?): Boolean {{
+              val savedFile = findSavedHtmlForUrl(requestedUrl) ?: findSavedHtmlForUrl(visitedPages.lastOrNull()) ?: findSavedHtmlForUrl(startUrl)
+              if (savedFile == null || !savedFile.exists()) return false
+              isShowingSavedOfflineHtml = true
+              isShowingOfflineLoader = false
+              showOfflineBanner(true)
+              runOnUiThread {{
+                offlineLoaderView.visibility = View.GONE
+                webView.visibility = View.VISIBLE
+                webView.loadUrl("file://" + savedFile.absolutePath)
+              }}
+              return true
+            }}
+
             private fun injectScrollGuard() {{
               val js = """
                 (function() {{
@@ -617,10 +711,11 @@ jobs:
 
             private fun recordVisitedUrl(url: String?) {{
               val clean = url?.trim() ?: return
-              if (clean.isEmpty() || clean == "about:blank" || clean.startsWith("data:")) return
+              if (clean.isEmpty() || clean == "about:blank" || clean.startsWith("data:") || clean.startsWith("file://")) return
+              saveVisitedUrlIndex(clean)
               if (visitedPages.lastOrNull() != clean) {{
                 visitedPages.addLast(clean)
-                if (visitedPages.size > 40) visitedPages.removeFirst()
+                if (visitedPages.size > 60) visitedPages.removeFirst()
               }}
             }}
 
@@ -630,30 +725,44 @@ jobs:
               }}
             }}
 
-            private fun showOfflineLoader(failedUrl: String?) {{
-              if (!failedUrl.isNullOrBlank() && failedUrl != "about:blank") {{
+            private fun handleNetworkFailure(failedUrl: String?) {{
+              if (!failedUrl.isNullOrBlank() && failedUrl != "about:blank" && !failedUrl.startsWith("file://")) {{
                 lastFailedUrl = failedUrl
               }}
+              runOnUiThread {{
+                if (::webView.isInitialized) {{
+                  webView.visibility = View.INVISIBLE
+                  webView.loadUrl("about:blank")
+                }}
+              }}
+              if (renderSavedOfflineHtml(failedUrl)) {{
+                return
+              }}
               isShowingOfflineLoader = true
+              isShowingSavedOfflineHtml = false
               showOfflineBanner(true)
               runOnUiThread {{
-                offlineStatusText.text = "No network connection. Waiting to reconnect..."
+                offlineStatusText.text = "No cached page yet & no network. Waiting to connect..."
                 offlineLoaderView.visibility = View.VISIBLE
               }}
             }}
 
             private fun hideOfflineLoaderAndReload() {{
-              offlineCacheAttempted = false
               showOfflineBanner(false)
-              if (::webView.isInitialized) {{
-                webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
-              }}
-              if (!isShowingOfflineLoader) return
+              val wasOfflineHtml = isShowingSavedOfflineHtml
+              val wasOfflineLoader = isShowingOfflineLoader
+              isShowingSavedOfflineHtml = false
               isShowingOfflineLoader = false
               val target = lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl
               runOnUiThread {{
                 offlineLoaderView.visibility = View.GONE
-                webView.loadUrl(target)
+                if (::webView.isInitialized) {{
+                  webView.visibility = View.VISIBLE
+                  webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
+                  if (wasOfflineLoader || wasOfflineHtml) {{
+                    webView.loadUrl(target)
+                  }}
+                }}
               }}
             }}
 
@@ -663,7 +772,7 @@ jobs:
                 connectivityManager = cm
                 val cb = object : ConnectivityManager.NetworkCallback() {{
                   override fun onAvailable(network: Network) {{
-                    mainHandler.postDelayed({{ hideOfflineLoaderAndReload() }}, 400)
+                    mainHandler.postDelayed({{ hideOfflineLoaderAndReload() }}, 450)
                   }}
                   override fun onLost(network: Network) {{
                     mainHandler.postDelayed({{
@@ -695,7 +804,7 @@ jobs:
               }}
 
               offlineBanner = TextView(this).apply {{
-                text = "Offline Mode — Showing cached HTML frontend (backend paused)"
+                text = "Offline Mode — Showing saved HTML frontend (live backend paused)"
                 textSize = 12f
                 setTextColor(Color.parseColor("#fef3c7"))
                 setBackgroundColor(Color.parseColor("#78350f"))
@@ -731,6 +840,16 @@ jobs:
                   @JavascriptInterface
                   fun setAtTop(atTop: Boolean) {{
                     innerPageAtTop = atTop
+                  }}
+                  @JavascriptInterface
+                  fun saveOfflineHtml(pageUrl: String, htmlContent: String) {{
+                    if (pageUrl.isBlank() || pageUrl == "about:blank" || pageUrl.startsWith("file://")) return
+                    if (htmlContent.length < 80) return
+                    try {{
+                      saveVisitedUrlIndex(pageUrl)
+                      val outFile = File(getOfflineHtmlDir(), sha256Hex(pageUrl) + ".html")
+                      outFile.writeText(htmlContent, Charsets.UTF_8)
+                    }} catch (_: Exception) {{}}
                   }}
                 }}, "CitByteBridge")
 
@@ -801,38 +920,41 @@ jobs:
                   override fun onPageFinished(view: WebView?, url: String?) {{
                     super.onPageFinished(view, url)
                     injectScrollGuard()
-                    if (!url.isNullOrBlank() && url != "about:blank" && !isShowingOfflineLoader) {{
-                      recordVisitedUrl(url)
+                    val clean = url ?: ""
+                    if (clean == "about:blank") return
+                    if (clean.startsWith("file://")) {{
+                      isShowingSavedOfflineHtml = true
+                      isShowingOfflineLoader = false
+                      view?.visibility = View.VISIBLE
                       offlineLoaderView.visibility = View.GONE
+                      showOfflineBanner(true)
+                      return
+                    }}
+                    if (!isShowingOfflineLoader) {{
+                      isShowingSavedOfflineHtml = false
+                      view?.visibility = View.VISIBLE
+                      offlineLoaderView.visibility = View.GONE
+                      recordVisitedUrl(clean)
+                      if (isNetworkConnected()) {{
+                        showOfflineBanner(false)
+                        mainHandler.postDelayed({{ captureAndSavePageHtml(clean) }}, 700)
+                      }} else {{
+                        showOfflineBanner(true)
+                      }}
                     }}
                   }}
 
                   override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {{
                     super.onReceivedError(view, request, error)
                     if (request?.isForMainFrame == true) {{
-                      val failed = request.url?.toString()
-                      if (!isNetworkConnected() && !offlineCacheAttempted && !failed.isNullOrBlank()) {{
-                        offlineCacheAttempted = true
-                        showOfflineBanner(true)
-                        view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
-                        view?.loadUrl(failed)
-                        return
-                      }}
-                      showOfflineLoader(failed)
+                      handleNetworkFailure(request.url?.toString())
                     }}
                   }}
 
                   @Suppress("DEPRECATION")
                   override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {{
                     super.onReceivedError(view, errorCode, description, failingUrl)
-                    if (!isNetworkConnected() && !offlineCacheAttempted && !failingUrl.isNullOrBlank()) {{
-                      offlineCacheAttempted = true
-                      showOfflineBanner(true)
-                      view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
-                      view?.loadUrl(failingUrl)
-                      return
-                    }}
-                    showOfflineLoader(failingUrl)
+                    handleNetworkFailure(failingUrl)
                   }}
 
                   override fun shouldOverrideUrlLoading(view: WebView?, req: WebResourceRequest?): Boolean {{
@@ -840,7 +962,6 @@ jobs:
                     val urlStr = uri.toString()
                     val scheme = (uri.scheme ?: "").lowercase()
                     val host = (uri.host ?: "").lowercase()
-                    offlineCacheAttempted = false
 
                     if (scheme != "http" && scheme != "https") {{
                       if (scheme == "intent") {{
@@ -864,22 +985,31 @@ jobs:
                     }}
 
                     if (!isNetworkConnected()) {{
-                      view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
                       showOfflineBanner(true)
+                      if (renderSavedOfflineHtml(urlStr)) {{
+                        return true
+                      }}
                     }}
                     return false
                   }}
                 }}
-                recordVisitedUrl(startUrl)
-                loadUrl(startUrl)
+
+                if (isNetworkConnected()) {{
+                  recordVisitedUrl(startUrl)
+                  loadUrl(startUrl)
+                }} else {{
+                  if (!renderSavedOfflineHtml(startUrl)) {{
+                    recordVisitedUrl(startUrl)
+                    loadUrl(startUrl)
+                  }}
+                }}
               }}
 
               swipe.setOnChildScrollUpCallback {{ _, _ ->
-                !pullToRefreshEnabled || isShowingOfflineLoader || webView.scrollY > 4 || !innerPageAtTop
+                !pullToRefreshEnabled || isShowingOfflineLoader || isShowingSavedOfflineHtml || webView.scrollY > 4 || !innerPageAtTop
               }}
               swipe.setOnRefreshListener {{
-                if (pullToRefreshEnabled && !isShowingOfflineLoader && webView.scrollY <= 4 && innerPageAtTop && isNetworkConnected()) {{
-                  offlineCacheAttempted = false
+                if (pullToRefreshEnabled && !isShowingOfflineLoader && !isShowingSavedOfflineHtml && webView.scrollY <= 4 && innerPageAtTop && isNetworkConnected()) {{
                   webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
                   webView.reload()
                 }}
@@ -933,10 +1063,13 @@ jobs:
                 setBackgroundColor(Color.parseColor("#10b981"))
                 setTextColor(Color.parseColor("#052e16"))
                 setOnClickListener {{
-                  offlineCacheAttempted = false
-                  offlineStatusText.text = "Reconnecting..."
                   isShowingOfflineLoader = false
+                  isShowingSavedOfflineHtml = false
                   offlineLoaderView.visibility = View.GONE
+                  if (!isNetworkConnected() && renderSavedOfflineHtml(lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl)) {{
+                    return@setOnClickListener
+                  }}
+                  webView.visibility = View.VISIBLE
                   webView.settings.cacheMode = if (isNetworkConnected()) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_CACHE_ELSE_NETWORK
                   webView.loadUrl(lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl)
                 }}
@@ -982,6 +1115,7 @@ jobs:
                   if (isShowingOfflineLoader) {{
                     isShowingOfflineLoader = false
                     offlineLoaderView.visibility = View.GONE
+                    webView.visibility = View.VISIBLE
                   }}
                   if (webView.canGoBack()) {{
                     if (visitedPages.size > 1) visitedPages.removeLast()
@@ -992,6 +1126,10 @@ jobs:
                     visitedPages.removeLast()
                     val previousPage = visitedPages.lastOrNull()
                     if (!previousPage.isNullOrBlank()) {{
+                      if (!isNetworkConnected() && renderSavedOfflineHtml(previousPage)) {{
+                        return
+                      }}
+                      webView.visibility = View.VISIBLE
                       webView.loadUrl(previousPage)
                       return
                     }}
