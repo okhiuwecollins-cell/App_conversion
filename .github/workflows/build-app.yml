@@ -35,6 +35,10 @@ on:
         required: false
         default: "1"
         type: string
+      splash_tagline:
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -50,6 +54,7 @@ jobs:
       THEME_COLOR: ${{ inputs.theme_color }}
       ICON_URL: ${{ inputs.icon_url }}
       ALLOW_ALL_LINKS: ${{ inputs.allow_all_links }}
+      SPLASH_TAGLINE: ${{ inputs.splash_tagline }}
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - name: Setup Node
@@ -104,6 +109,7 @@ jobs:
             build = @{
               appId = $env:PACKAGE_ID
               productName = $safeProduct
+              files = @("main.js", "package.json", "build/**/*")
               win = $winConfig
               nsis = @{
                 oneClick = $false
@@ -121,34 +127,140 @@ jobs:
 
           $cfg = @{
             name = $safeProduct
+            tagline = if ($env:SPLASH_TAGLINE) { $env:SPLASH_TAGLINE.Trim() } else { "Welcome to $safeProduct" }
             url = $env:TARGET_URL
             color = if ($env:THEME_COLOR) { $env:THEME_COLOR } else { "#0f172a" }
             allowAll = ($env:ALLOW_ALL_LINKS -eq "1")
           } | ConvertTo-Json -Compress
 
-          $mainLines = @(
-            "const { app, BrowserWindow, shell, session } = require('electron');"
-            "const APP_CONFIG = $cfg;"
-            "app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');"
-            "const baseHost = (() => { try { return new URL(APP_CONFIG.url).hostname.toLowerCase(); } catch { return ''; } })();"
-            "function isSameDomain(u) { try { const h = new URL(u).hostname.toLowerCase(); return baseHost && (h === baseHost || h.endsWith('.' + baseHost)); } catch { return false; } }"
-            "app.whenReady().then(() => {"
-            "  const allowedPerms = new Set(['media', 'geolocation', 'notifications', 'mediaKeySystem', 'pointerLock', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'display-capture', 'openExternal']);"
-            "  session.defaultSession.setPermissionCheckHandler((wc, permission) => allowedPerms.has(permission));"
-            "  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => callback(allowedPerms.has(permission)));"
-            "  const win = new BrowserWindow({ width: 1200, height: 800, title: APP_CONFIG.name, backgroundColor: APP_CONFIG.color, autoHideMenuBar: true, webPreferences: { contextIsolation: true, nodeIntegration: false } });"
-            "  win.webContents.setWindowOpenHandler(({ url }) => {"
-            "    if (!isSameDomain(url) || APP_CONFIG.allowAll) { shell.openExternal(url).catch(() => {}); return { action: 'deny' }; }"
-            "    return { action: 'allow' };"
-            "  });"
-            "  win.webContents.on('will-navigate', (e, url) => {"
-            "    if (!url.startsWith('http://') && !url.startsWith('https://')) { e.preventDefault(); shell.openExternal(url).catch(() => {}); }"
-            "  });"
-            "  win.loadURL(APP_CONFIG.url);"
-            "});"
-            "app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });"
-          )
-          Set-Content -Path main.js -Value $mainLines -Encoding UTF8
+          $mainJs = @'
+          const { app, BrowserWindow, shell, session, ipcMain } = require('electron');
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+          const APP_CONFIG = __APP_CONFIG__;
+
+          app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+          app.commandLine.appendSwitch('enable-gpu-rasterization');
+          app.commandLine.appendSwitch('enable-zero-copy');
+
+          const baseHost = (() => { try { return new URL(APP_CONFIG.url).hostname.toLowerCase(); } catch { return ''; } })();
+          function isSameDomain(u) { try { const h = new URL(u).hostname.toLowerCase(); return baseHost && (h === baseHost || h.endsWith('.' + baseHost)); } catch { return false; } }
+          function escHtml(s) { return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+          function getIconDataUrl() {
+            try {
+              const p = path.join(__dirname, 'build', 'icon.png');
+              if (fs.existsSync(p)) return 'data:image/png;base64,' + fs.readFileSync(p).toString('base64');
+            } catch {}
+            return '';
+          }
+          function cacheDir() {
+            const d = path.join(app.getPath('userData'), 'offline_html_cache');
+            if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+            return d;
+          }
+          function hashUrl(u) { return crypto.createHash('sha256').update(String(u || '')).digest('hex'); }
+          function findCachedHtml(u) {
+            if (!u || u.startsWith('file://') || u.startsWith('data:') || u === 'about:blank') return null;
+            const d = cacheDir();
+            const candidates = [u, u.split('?')[0], APP_CONFIG.url];
+            for (const c of candidates) {
+              const f = path.join(d, hashUrl(c) + '.html');
+              if (fs.existsSync(f) && fs.statSync(f).size > 80) return f;
+            }
+            return null;
+          }
+          function buildSplashHtml(iconUrl) {
+            const initials = escHtml((APP_CONFIG.name || 'A').slice(0, 2).toUpperCase());
+            const iconMarkup = iconUrl
+              ? `<img src="${iconUrl}" style="width:84px;height:84px;border-radius:20px;object-fit:cover;box-shadow:0 12px 30px rgba(0,0,0,0.4);" />`
+              : `<div style="width:84px;height:84px;border-radius:20px;background:rgba(255,255,255,0.14);display:grid;place-items:center;font-size:30px;font-weight:800;">${initials}</div>`;
+            return 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!doctype html><html><body style="margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:${escHtml(APP_CONFIG.color)};color:#fff;font-family:system-ui,Segoe UI,sans-serif;text-align:center;user-select:none;">${iconMarkup}<h2 style="margin:18px 0 6px;font-size:20px;">${escHtml(APP_CONFIG.name)}</h2><p style="margin:0 24px 20px;font-size:13px;opacity:0.82;">${escHtml(APP_CONFIG.tagline)}</p><div style="width:28px;height:28px;border:3px solid rgba(255,255,255,0.25);border-top-color:#fff;border-radius:50%;animation:sp 0.8s linear infinite;"></div><style>@keyframes sp{to{transform:rotate(360deg)}}</style></body></html>`);
+          }
+          function buildOfflineLoaderHtml(targetUrl, iconUrl) {
+            const iconMarkup = iconUrl
+              ? `<img src="${iconUrl}" style="width:68px;height:68px;border-radius:16px;object-fit:cover;margin-bottom:14px;" />`
+              : '';
+            return 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!doctype html><html><body style="margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:${escHtml(APP_CONFIG.color)};color:#fff;font-family:system-ui,Segoe UI,sans-serif;text-align:center;padding:24px;">${iconMarkup}<div style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:rgba(0,0,0,0.35);font-size:13px;margin-bottom:14px;"><span>&#9889;</span><strong>Offline</strong></div><h3 style="margin:0 0 8px;">${escHtml(APP_CONFIG.name)}</h3><p style="margin:0 0 18px;font-size:13px;opacity:0.8;">Waiting for network connection...</p><button onclick="location.href='${escHtml(targetUrl)}'" style="padding:10px 20px;border:0;border-radius:10px;background:#10b981;color:#052e16;font-weight:700;cursor:pointer;">Retry</button><script>window.addEventListener('online',()=>location.href='${escHtml(targetUrl)}');</script></body></html>`);
+          }
+
+          app.whenReady().then(() => {
+            const ses = session.fromPartition('persist:citbyte_app');
+            ses.setPermissionCheckHandler(() => true);
+            ses.setPermissionRequestHandler((wc, permission, callback) => callback(true));
+            ses.setDevicePermissionHandler(() => true);
+
+            const iconDataUrl = getIconDataUrl();
+            const splash = new BrowserWindow({
+              width: 420, height: 340, frame: false, resizable: false, center: true,
+              backgroundColor: APP_CONFIG.color, alwaysOnTop: true, show: true
+            });
+            splash.loadURL(buildSplashHtml(iconDataUrl));
+
+            const win = new BrowserWindow({
+              width: 1200, height: 800, show: false, title: APP_CONFIG.name,
+              backgroundColor: APP_CONFIG.color, autoHideMenuBar: true,
+              webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
+            });
+
+            let lastRequestedUrl = APP_CONFIG.url;
+            let splashClosed = false;
+            const closeSplash = () => {
+              if (splashClosed) return;
+              splashClosed = true;
+              if (!win.isDestroyed()) win.show();
+              if (!splash.isDestroyed()) splash.close();
+            };
+            setTimeout(closeSplash, 3500);
+
+            win.webContents.setWindowOpenHandler(({ url }) => {
+              if (!isSameDomain(url) || APP_CONFIG.allowAll) { shell.openExternal(url).catch(() => {}); return { action: 'deny' }; }
+              return { action: 'allow' };
+            });
+
+            win.webContents.on('will-navigate', (e, url) => {
+              lastRequestedUrl = url;
+              if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('file://') && !url.startsWith('data:') && !url.startsWith('about:')) {
+                e.preventDefault();
+                shell.openExternal(url).catch(() => {});
+              }
+            });
+
+            win.webContents.on('did-finish-load', () => {
+              closeSplash();
+              const cur = win.webContents.getURL();
+              if (!cur || cur.startsWith('file://') || cur.startsWith('data:') || cur === 'about:blank') {
+                if (cur && cur.startsWith('file://')) {
+                  win.webContents.executeJavaScript(`(function(){if(document.getElementById('cb-off-pill'))return;var d=document.createElement('div');d.id='cb-off-pill';d.style.cssText='position:fixed;top:10px;right:10px;z-index:2147483647;display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:rgba(15,23,42,0.85);color:#fef3c7;font:600 11px/1 system-ui,sans-serif;border:1px solid rgba(245,158,11,0.5);pointer-events:auto;cursor:pointer;';d.innerHTML='<span>&#9888;</span><span>Offline</span>';d.onclick=function(){location.href=${JSON.stringify(lastRequestedUrl || APP_CONFIG.url)};};document.body&&document.body.appendChild(d);})();`).catch(() => {});
+                }
+                return;
+              }
+              lastRequestedUrl = cur;
+              win.webContents.executeJavaScript(`(function(){try{var css='';for(var i=0;i<document.styleSheets.length;i++){try{var r=document.styleSheets[i].cssRules;if(r){for(var j=0;j<r.length;j++)css+=r[j].cssText+'\\n';}}catch(e){}}var h=document.documentElement.outerHTML;if(!h||h.length<80)return null;var base='<base href="'+location.href.replace(/"/g,'&quot;')+'">';var st=css?'<style data-cb-off="1">'+css+'</style>':'';if(/<head[^>]*>/i.test(h))h=h.replace(/<head([^>]*)>/i,'<head$1>'+base+st);else h='<head>'+base+st+'</head>'+h;return{url:location.href,html:h};}catch(e){return null;}})()`).then(res => {
+                if (res && res.url && res.html) {
+                  fs.writeFileSync(path.join(cacheDir(), hashUrl(res.url) + '.html'), res.html, 'utf8');
+                }
+              }).catch(() => {});
+            });
+
+            win.webContents.on('did-fail-load', (e, errCode, errDesc, validatedUrl, isMainFrame) => {
+              if (!isMainFrame || errCode === -3) return;
+              closeSplash();
+              const target = validatedUrl || lastRequestedUrl || APP_CONFIG.url;
+              const cached = findCachedHtml(target);
+              if (cached) {
+                win.loadFile(cached);
+              } else {
+                win.loadURL(buildOfflineLoaderHtml(target, iconDataUrl));
+              }
+            });
+
+            win.loadURL(APP_CONFIG.url);
+          });
+          app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+          '@
+          $mainJs = $mainJs.Replace('__APP_CONFIG__', $cfg)
+          Set-Content -Path main.js -Value $mainJs -Encoding UTF8
 
           npm install --no-audit --no-fund
           npx electron-builder --win --x64
@@ -169,6 +281,7 @@ jobs:
       TARGET_URL: ${{ inputs.target_url }}
       THEME_COLOR: ${{ inputs.theme_color }}
       ICON_URL: ${{ inputs.icon_url }}
+      SPLASH_TAGLINE: ${{ inputs.splash_tagline }}
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - name: Setup Node
@@ -185,6 +298,7 @@ jobs:
           node -e '
             const fs = require("fs");
             const safeName = (process.env.APP_NAME || "CitByte App").replace(/[\\/:*?"<>|]/g, " ").trim() || "CitByte App";
+            const tagline = (process.env.SPLASH_TAGLINE || "").trim() || ("Welcome to " + safeName);
             const macCfg = {
               target: ["dmg"],
               identity: null,
@@ -204,6 +318,7 @@ jobs:
               build: {
                 appId: process.env.PACKAGE_ID,
                 productName: safeName,
+                files: ["main.js", "package.json", "build/**/*"],
                 mac: macCfg
               },
               devDependencies: {
@@ -214,30 +329,107 @@ jobs:
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
             const cfg = JSON.stringify({
               name: safeName,
+              tagline: tagline,
               url: process.env.TARGET_URL,
               color: process.env.THEME_COLOR || "#0f172a"
             });
-            fs.writeFileSync("main.js", [
-              "const { app, BrowserWindow, shell, session, systemPreferences } = require(\"electron\");",
-              "const CFG = " + cfg + ";",
-              "app.commandLine.appendSwitch(\"autoplay-policy\", \"no-user-gesture-required\");",
-              "app.whenReady().then(() => {",
-              "  const allowedPerms = new Set([\"media\", \"geolocation\", \"notifications\", \"mediaKeySystem\", \"pointerLock\", \"fullscreen\", \"clipboard-read\", \"clipboard-sanitized-write\", \"display-capture\", \"openExternal\"]);",
-              "  session.defaultSession.setPermissionCheckHandler((wc, permission) => allowedPerms.has(permission));",
-              "  session.defaultSession.setPermissionRequestHandler(async (wc, permission, callback) => {",
-              "    if (!allowedPerms.has(permission)) return callback(false);",
-              "    if (permission === \"media\" && process.platform === \"darwin\") {",
-              "      try { await systemPreferences.askForMediaAccess(\"camera\"); await systemPreferences.askForMediaAccess(\"microphone\"); } catch (e) {}",
-              "    }",
-              "    callback(true);",
-              "  });",
-              "  const win = new BrowserWindow({ width: 1200, height: 800, title: CFG.name, backgroundColor: CFG.color, webPreferences: { contextIsolation: true, nodeIntegration: false } });",
-              "  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url).catch(() => {}); return { action: \"deny\" }; });",
-              "  win.webContents.on(\"will-navigate\", (e, url) => { if (!url.startsWith(\"http://\") && !url.startsWith(\"https://\")) { e.preventDefault(); shell.openExternal(url).catch(() => {}); } });",
-              "  win.loadURL(CFG.url);",
-              "});",
-              "app.on(\"window-all-closed\", () => { if (process.platform !== \"darwin\") app.quit(); });"
-            ].join("\n"));
+            const mainJs = `
+          const { app, BrowserWindow, shell, session, systemPreferences } = require("electron");
+          const fs = require("fs");
+          const path = require("path");
+          const crypto = require("crypto");
+          const CFG = ${cfg};
+          app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+          app.commandLine.appendSwitch("enable-gpu-rasterization");
+
+          function escHtml(s) { return String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+          function getIconDataUrl() {
+            try {
+              const p = path.join(__dirname, "build", "icon.png");
+              if (fs.existsSync(p)) return "data:image/png;base64," + fs.readFileSync(p).toString("base64");
+            } catch {}
+            return "";
+          }
+          function cacheDir() {
+            const d = path.join(app.getPath("userData"), "offline_html_cache");
+            if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+            return d;
+          }
+          function hashUrl(u) { return crypto.createHash("sha256").update(String(u || "")).digest("hex"); }
+          function findCachedHtml(u) {
+            if (!u || u.startsWith("file://") || u.startsWith("data:") || u === "about:blank") return null;
+            const d = cacheDir();
+            for (const c of [u, u.split("?")[0], CFG.url]) {
+              const f = path.join(d, hashUrl(c) + ".html");
+              if (fs.existsSync(f) && fs.statSync(f).size > 80) return f;
+            }
+            return null;
+          }
+          function buildSplashHtml(iconUrl) {
+            const init = escHtml((CFG.name || "A").slice(0, 2).toUpperCase());
+            const im = iconUrl ? "<img src=\\"" + iconUrl + "\\" style=\\"width:84px;height:84px;border-radius:20px;object-fit:cover;\\" />" : "<div style=\\"width:84px;height:84px;border-radius:20px;background:rgba(255,255,255,0.14);display:grid;place-items:center;font-size:30px;font-weight:800;\\">" + init + "</div>";
+            return "data:text/html;charset=utf-8," + encodeURIComponent("<!doctype html><html><body style=\\"margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:" + escHtml(CFG.color) + ";color:#fff;font-family:-apple-system,sans-serif;text-align:center;\\">" + im + "<h2 style=\\"margin:18px 0 6px;font-size:20px;\\">" + escHtml(CFG.name) + "</h2><p style=\\"margin:0 24px 20px;font-size:13px;opacity:0.82;\\">" + escHtml(CFG.tagline) + "</p><div style=\\"width:28px;height:28px;border:3px solid rgba(255,255,255,0.25);border-top-color:#fff;border-radius:50%;animation:sp 0.8s linear infinite;\\"></div><style>@keyframes sp{to{transform:rotate(360deg)}}</style></body></html>");
+          }
+          function buildOfflineLoaderHtml(targetUrl, iconUrl) {
+            const im = iconUrl ? "<img src=\\"" + iconUrl + "\\" style=\\"width:68px;height:68px;border-radius:16px;object-fit:cover;margin-bottom:14px;\\" />" : "";
+            return "data:text/html;charset=utf-8," + encodeURIComponent("<!doctype html><html><body style=\\"margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:" + escHtml(CFG.color) + ";color:#fff;font-family:-apple-system,sans-serif;text-align:center;padding:24px;\\">" + im + "<div style=\\"display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:rgba(0,0,0,0.35);font-size:13px;margin-bottom:14px;\\"><strong>Offline</strong></div><h3 style=\\"margin:0 0 8px;\\">" + escHtml(CFG.name) + "</h3><p style=\\"margin:0 0 18px;font-size:13px;opacity:0.8;\\">Waiting for network...</p><button onclick=\\"location.href=" + JSON.stringify(targetUrl) + "\\" style=\\"padding:10px 20px;border:0;border-radius:10px;background:#10b981;color:#052e16;font-weight:700;cursor:pointer;\\">Retry</button><script>window.addEventListener(\\"online\\",()=>location.href=" + JSON.stringify(targetUrl) + ");</script></body></html>");
+          }
+
+          app.whenReady().then(() => {
+            const ses = session.fromPartition("persist:citbyte_app");
+            ses.setPermissionCheckHandler(() => true);
+            ses.setDevicePermissionHandler(() => true);
+            ses.setPermissionRequestHandler(async (wc, permission, callback) => {
+              if (permission === "media" && process.platform === "darwin") {
+                try { await systemPreferences.askForMediaAccess("camera"); await systemPreferences.askForMediaAccess("microphone"); } catch (e) {}
+              }
+              callback(true);
+            });
+            const iconUrl = getIconDataUrl();
+            const splash = new BrowserWindow({ width: 420, height: 340, frame: false, resizable: false, center: true, backgroundColor: CFG.color, alwaysOnTop: true, show: true });
+            splash.loadURL(buildSplashHtml(iconUrl));
+            const win = new BrowserWindow({ width: 1200, height: 800, show: false, title: CFG.name, backgroundColor: CFG.color, webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+            let lastRequestedUrl = CFG.url;
+            let splashClosed = false;
+            const closeSplash = () => {
+              if (splashClosed) return;
+              splashClosed = true;
+              if (!win.isDestroyed()) win.show();
+              if (!splash.isDestroyed()) splash.close();
+            };
+            setTimeout(closeSplash, 3500);
+            win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url).catch(() => {}); return { action: "deny" }; });
+            win.webContents.on("will-navigate", (e, url) => {
+              lastRequestedUrl = url;
+              if (!url.startsWith("http://") && !url.startsWith("https://") && !url.startsWith("file://") && !url.startsWith("data:") && !url.startsWith("about:")) { e.preventDefault(); shell.openExternal(url).catch(() => {}); }
+            });
+            win.webContents.on("did-finish-load", () => {
+              closeSplash();
+              const cur = win.webContents.getURL();
+              if (!cur || cur.startsWith("file://") || cur.startsWith("data:") || cur === "about:blank") {
+                if (cur && cur.startsWith("file://")) {
+                  win.webContents.executeJavaScript("(function(){if(document.getElementById(\\"cb-off-pill\\"))return;var d=document.createElement(\\"div\\");d.id=\\"cb-off-pill\\";d.style.cssText=\\"position:fixed;top:10px;right:10px;z-index:2147483647;display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:rgba(15,23,42,0.85);color:#fef3c7;font:600 11px/1 -apple-system,sans-serif;border:1px solid rgba(245,158,11,0.5);cursor:pointer;\\";d.textContent=\\"Offline\\";d.onclick=function(){location.href=" + JSON.stringify(lastRequestedUrl || CFG.url) + ";};document.body&&document.body.appendChild(d);})();").catch(() => {});
+                }
+                return;
+              }
+              lastRequestedUrl = cur;
+              win.webContents.executeJavaScript("(function(){try{var css=\\"\\";for(var i=0;i<document.styleSheets.length;i++){try{var r=document.styleSheets[i].cssRules;if(r){for(var j=0;j<r.length;j++)css+=r[j].cssText+\\"\\\\n\\";}}catch(e){}}var h=document.documentElement.outerHTML;if(!h||h.length<80)return null;var base=\\"<base href=\\"\\"+location.href.replace(/\\"/g,\\"&quot;\\")+\\"\\">\\";var st=css?\\"<style data-cb-off=1>\\"+css+\\"</style>\\":\\"\\";if(/<head[^>]*>/i.test(h))h=h.replace(/<head([^>]*)>/i,\\"<head$1>\\"+base+st);else h=\\"<head>\\"+base+st+\\"</head>\\"+h;return{url:location.href,html:h};}catch(e){return null;}})()").then(res => {
+                if (res && res.url && res.html) fs.writeFileSync(path.join(cacheDir(), hashUrl(res.url) + ".html"), res.html, "utf8");
+              }).catch(() => {});
+            });
+            win.webContents.on("did-fail-load", (e, errCode, errDesc, validatedUrl, isMainFrame) => {
+              if (!isMainFrame || errCode === -3) return;
+              closeSplash();
+              const target = validatedUrl || lastRequestedUrl || CFG.url;
+              const cached = findCachedHtml(target);
+              if (cached) win.loadFile(cached);
+              else win.loadURL(buildOfflineLoaderHtml(target, iconUrl));
+            });
+            win.loadURL(CFG.url);
+          });
+          app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
+          `;
+            fs.writeFileSync("main.js", mainJs);
           '
           npm install --no-audit --no-fund
           npx electron-builder --mac
@@ -261,6 +453,7 @@ jobs:
       ICON_URL: ${{ inputs.icon_url }}
       PULL_TO_REFRESH: ${{ inputs.pull_to_refresh }}
       ALLOW_ALL_LINKS: ${{ inputs.allow_all_links }}
+      SPLASH_TAGLINE: ${{ inputs.splash_tagline }}
     steps:
       - name: Configure Java 17, Android SDK & Gradle 8.5
         run: |
@@ -402,6 +595,7 @@ jobs:
           dependencies {
             implementation("androidx.appcompat:appcompat:1.6.1")
             implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+            implementation("androidx.biometric:biometric:1.1.0")
           }
           EOF
 
@@ -420,6 +614,7 @@ jobs:
 
           raw_name = os.environ["APP_NAME"].strip() or "CitByte App"
           app_name = android_xml_string(raw_name)
+          raw_tagline = (os.environ.get("SPLASH_TAGLINE") or "").strip() or f"Welcome to {raw_name}"
           target_url = os.environ["TARGET_URL"].strip()
           parsed_host = (urllib.parse.urlparse(target_url).hostname or "").lower()
           color = os.environ.get("THEME_COLOR") or "#0f172a"
@@ -449,11 +644,28 @@ jobs:
             <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
             <uses-permission android:name="android.permission.VIBRATE" />
+            <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+            <uses-permission android:name="android.permission.USE_FINGERPRINT" />
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+            <uses-permission android:name="android.permission.BLUETOOTH" />
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+            <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+            <uses-permission android:name="android.permission.NFC" />
+            <uses-permission android:name="android.permission.BODY_SENSORS" />
+            <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+            <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+            <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+            <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
             <uses-feature android:name="android.hardware.camera" android:required="false" />
             <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
             <uses-feature android:name="android.hardware.microphone" android:required="false" />
             <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+            <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
+            <uses-feature android:name="android.hardware.biometrics" android:required="false" />
+            <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+            <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
             <queries>
               <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="https" /></intent>
@@ -485,10 +697,13 @@ jobs:
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.net.ConnectivityManager
           import android.net.Network
           import android.net.NetworkCapabilities
           import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
@@ -498,6 +713,7 @@ jobs:
           import android.webkit.*
           import android.widget.Button
           import android.widget.FrameLayout
+          import android.widget.ImageView
           import android.widget.LinearLayout
           import android.widget.ProgressBar
           import android.widget.TextView
@@ -505,6 +721,8 @@ jobs:
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.biometric.BiometricManager
+          import androidx.biometric.BiometricPrompt
           import androidx.core.content.ContextCompat
           import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
           import org.json.JSONObject
@@ -513,9 +731,14 @@ jobs:
 
           class MainActivity : AppCompatActivity() {{
             private lateinit var webView: WebView
-            private lateinit var offlineBanner: TextView
+            private lateinit var offlinePill: LinearLayout
+            private lateinit var splashOverlay: LinearLayout
             private lateinit var offlineLoaderView: LinearLayout
             private lateinit var offlineStatusText: TextView
+
+            private val appNameStr = "{kt_escape(raw_name)}"
+            private val splashTaglineStr = "{kt_escape(raw_tagline)}"
+            private val themeColorHex = "{kt_escape(color)}"
             private val baseHost = "{kt_escape(parsed_host)}"
             private val startUrl = "{kt_escape(target_url)}"
             private val allowAllLinks = {allow_all}
@@ -524,6 +747,7 @@ jobs:
             @Volatile private var innerPageAtTop: Boolean = true
             private var isShowingOfflineLoader = false
             private var isShowingSavedOfflineHtml = false
+            private var splashDismissed = false
             private var lastFailedUrl: String? = null
             private var lastBackPressedTime: Long = 0L
             private var lastToastTime: Long = 0L
@@ -536,6 +760,7 @@ jobs:
             private var pendingGeoOrigin: String? = null
             private var pendingGeoCallback: GeolocationPermissions.Callback? = null
             private var filePathCallback: ValueCallback<Array<Uri>>? = null
+            private var pendingAnyPermCallbackId: String? = null
 
             private val permissionLauncher = registerForActivityResult(
               ActivityResultContracts.RequestMultiplePermissions()
@@ -566,6 +791,12 @@ jobs:
                 pendingGeoOrigin = null
                 pendingGeoCallback = null
               }}
+
+              pendingAnyPermCallbackId?.let {{ cbId ->
+                val anyGranted = grants.values.any {{ it }} || grants.isEmpty()
+                dispatchBridgeCallback(cbId, anyGranted.toString())
+                pendingAnyPermCallbackId = null
+              }}
             }}
 
             private val fileChooserLauncher = registerForActivityResult(
@@ -580,6 +811,10 @@ jobs:
 
             private fun hasPerm(perm: String): Boolean =
               ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+
+            private fun parseThemeColor(fallback: String = "#0f172a"): Int {{
+              return try {{ Color.parseColor(themeColorHex) }} catch (_: Exception) {{ Color.parseColor(fallback) }}
+            }}
 
             private fun isNetworkConnected(): Boolean {{
               val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
@@ -651,12 +886,24 @@ jobs:
                   try {{
                     var doc = document.documentElement ? document.documentElement.outerHTML : '';
                     if (!doc || doc.length < 80) return;
+                    var css = '';
+                    try {{
+                      for (var i = 0; i < document.styleSheets.length; i++) {{
+                        try {{
+                          var rules = document.styleSheets[i].cssRules;
+                          if (rules) {{
+                            for (var j = 0; j < rules.length; j++) css += rules[j].cssText + '\\n';
+                          }}
+                        }} catch(se) {{}}
+                      }}
+                    }} catch(e1) {{}}
                     var baseTag = '<base href="' + location.href.replace(/"/g, '&quot;') + '">';
+                    var styleTag = css ? '<style data-citbyte-offline="1">' + css + '</style>' : '';
                     var html = doc;
                     if (/<head[^>]*>/i.test(html)) {{
-                      html = html.replace(/<head([^>]*)>/i, '<head$1>' + baseTag);
+                      html = html.replace(/<head([^>]*)>/i, '<head$1>' + baseTag + styleTag);
                     }} else {{
-                      html = '<head>' + baseTag + '</head>' + html;
+                      html = '<head>' + baseTag + styleTag + '</head>' + html;
                     }}
                     window.CitByteBridge.saveOfflineHtml(location.href, html);
                   }} catch(e) {{}}
@@ -670,7 +917,8 @@ jobs:
               if (savedFile == null || !savedFile.exists()) return false
               isShowingSavedOfflineHtml = true
               isShowingOfflineLoader = false
-              showOfflineBanner(true)
+              showOfflinePill(true)
+              dismissSplash()
               runOnUiThread {{
                 offlineLoaderView.visibility = View.GONE
                 webView.visibility = View.VISIBLE
@@ -679,31 +927,103 @@ jobs:
               return true
             }}
 
-            private fun injectScrollGuard() {{
+            private fun dispatchBridgeCallback(callbackId: String, jsonArg: String) {{
+              runOnUiThread {{
+                if (::webView.isInitialized) {{
+                  webView.evaluateJavascript("window.__cbResolve && window.__cbResolve(" + JSONObject.quote(callbackId) + ", " + jsonArg + ");", null)
+                }}
+              }}
+            }}
+
+            private fun triggerNativeBiometric(callbackId: String, title: String, subtitle: String) {{
+              runOnUiThread {{
+                try {{
+                  val bm = BiometricManager.from(this)
+                  val authenticators = if (Build.VERSION.SDK_INT >= 30) {{
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                  }} else {{
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+                  }}
+                  if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {{
+                    dispatchBridgeCallback(callbackId, "false")
+                    return@runOnUiThread
+                  }}
+                  val executor = ContextCompat.getMainExecutor(this)
+                  val prompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {{
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {{
+                      dispatchBridgeCallback(callbackId, "true")
+                    }}
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {{
+                      dispatchBridgeCallback(callbackId, "false")
+                    }}
+                    override fun onAuthenticationFailed() {{}}
+                  }})
+                  val infoBuilder = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle(title.ifBlank {{ appNameStr }})
+                    .setSubtitle(subtitle.ifBlank {{ "Verify your identity" }})
+                    .setAllowedAuthenticators(authenticators)
+                  if (Build.VERSION.SDK_INT < 30) {{
+                    infoBuilder.setNegativeButtonText("Cancel")
+                  }}
+                  prompt.authenticate(infoBuilder.build())
+                }} catch (_: Exception) {{
+                  dispatchBridgeCallback(callbackId, "false")
+                }}
+              }}
+            }}
+
+            private fun injectUniversalHelpers() {{
               val js = """
                 (function() {{
-                  if (window.__cbScrollGuardInstalled) return;
-                  window.__cbScrollGuardInstalled = true;
-                  function checkTop(target) {{
-                    if (window.scrollY > 4 || (document.documentElement && document.documentElement.scrollTop > 4) || (document.body && document.body.scrollTop > 4)) {{
-                      return false;
+                  if (!window.__cbScrollGuardInstalled) {{
+                    window.__cbScrollGuardInstalled = true;
+                    function checkTop(target) {{
+                      if (window.scrollY > 4 || (document.documentElement && document.documentElement.scrollTop > 4) || (document.body && document.body.scrollTop > 4)) return false;
+                      var el = target;
+                      while (el && el !== document.body && el !== document.documentElement) {{
+                        if (el.scrollTop && el.scrollTop > 4) return false;
+                        el = el.parentElement;
+                      }}
+                      return true;
                     }}
-                    var el = target;
-                    while (el && el !== document.body && el !== document.documentElement) {{
-                      if (el.scrollTop && el.scrollTop > 4) return false;
-                      el = el.parentElement;
-                    }}
-                    return true;
+                    document.addEventListener('touchstart', function(e) {{ try {{ window.CitByteBridge.setAtTop(checkTop(e.target)); }} catch(err) {{}} }}, {{ passive: true }});
+                    document.addEventListener('touchmove', function(e) {{ try {{ window.CitByteBridge.setAtTop(checkTop(e.target)); }} catch(err) {{}} }}, {{ passive: true }});
+                    window.addEventListener('scroll', function() {{ try {{ window.CitByteBridge.setAtTop(checkTop(null)); }} catch(err) {{}} }}, {{ passive: true }});
                   }}
-                  document.addEventListener('touchstart', function(e) {{
-                    try {{ window.CitByteBridge.setAtTop(checkTop(e.target)); }} catch(err) {{}}
-                  }}, {{ passive: true }});
-                  document.addEventListener('touchmove', function(e) {{
-                    try {{ window.CitByteBridge.setAtTop(checkTop(e.target)); }} catch(err) {{}}
-                  }}, {{ passive: true }});
-                  window.addEventListener('scroll', function() {{
-                    try {{ window.CitByteBridge.setAtTop(checkTop(null)); }} catch(err) {{}}
-                  }}, {{ passive: true }});
+                  if (!window.__cbDeviceBridgeInstalled) {{
+                    window.__cbDeviceBridgeInstalled = true;
+                    var __cbs = {{}};
+                    window.__cbResolve = function(id, val) {{
+                      if (__cbs[id]) {{ try {{ __cbs[id](val); }} catch(e) {{}} delete __cbs[id]; }}
+                    }};
+                    window.CitByteDevice = {{
+                      isOffline: function() {{ try {{ return !window.CitByteBridge.isOnline(); }} catch(e) {{ return !navigator.onLine; }} }},
+                      authenticateBiometric: function(title, subtitle) {{
+                        return new Promise(function(resolve) {{
+                          var id = 'bio_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+                          __cbs[id] = function(ok) {{ resolve(!!ok); }};
+                          try {{ window.CitByteBridge.authenticateBiometric(id, String(title || ''), String(subtitle || '')); }}
+                          catch(e) {{ resolve(false); }}
+                        }});
+                      }},
+                      requestPermission: function(permName) {{
+                        return new Promise(function(resolve) {{
+                          var id = 'prm_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+                          __cbs[id] = function(ok) {{ resolve(!!ok); }};
+                          try {{ window.CitByteBridge.requestDevicePermission(id, String(permName || 'all')); }}
+                          catch(e) {{ resolve(false); }}
+                        }});
+                      }}
+                    }};
+                    if (navigator.permissions && navigator.permissions.query) {{
+                      var origQuery = navigator.permissions.query.bind(navigator.permissions);
+                      navigator.permissions.query = function(desc) {{
+                        return origQuery(desc).catch(function() {{
+                          return {{ state: 'prompt', onchange: null }};
+                        }});
+                      }};
+                    }}
+                  }}
                 }})();
               """.trimIndent()
               webView.evaluateJavascript(js, null)
@@ -719,15 +1039,29 @@ jobs:
               }}
             }}
 
-            private fun showOfflineBanner(show: Boolean) {{
+            private fun showOfflinePill(show: Boolean) {{
               runOnUiThread {{
-                offlineBanner.visibility = if (show) View.VISIBLE else View.GONE
+                offlinePill.visibility = if (show) View.VISIBLE else View.GONE
+              }}
+            }}
+
+            private fun dismissSplash() {{
+              if (splashDismissed) return
+              splashDismissed = true
+              runOnUiThread {{
+                splashOverlay.animate().alpha(0f).setDuration(260).withEndAction {{
+                  splashOverlay.visibility = View.GONE
+                }}.start()
               }}
             }}
 
             private fun handleNetworkFailure(failedUrl: String?) {{
+              dismissSplash()
               if (!failedUrl.isNullOrBlank() && failedUrl != "about:blank" && !failedUrl.startsWith("file://")) {{
                 lastFailedUrl = failedUrl
+              }}
+              if (renderSavedOfflineHtml(failedUrl)) {{
+                return
               }}
               runOnUiThread {{
                 if (::webView.isInitialized) {{
@@ -735,20 +1069,17 @@ jobs:
                   webView.loadUrl("about:blank")
                 }}
               }}
-              if (renderSavedOfflineHtml(failedUrl)) {{
-                return
-              }}
               isShowingOfflineLoader = true
               isShowingSavedOfflineHtml = false
-              showOfflineBanner(true)
+              showOfflinePill(true)
               runOnUiThread {{
-                offlineStatusText.text = "No cached page yet & no network. Waiting to connect..."
+                offlineStatusText.text = "Waiting for network..."
                 offlineLoaderView.visibility = View.VISIBLE
               }}
             }}
 
             private fun hideOfflineLoaderAndReload() {{
-              showOfflineBanner(false)
+              showOfflinePill(false)
               val wasOfflineHtml = isShowingSavedOfflineHtml
               val wasOfflineLoader = isShowingOfflineLoader
               isShowingSavedOfflineHtml = false
@@ -780,7 +1111,7 @@ jobs:
                         if (::webView.isInitialized) {{
                           webView.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
                         }}
-                        showOfflineBanner(true)
+                        showOfflinePill(true)
                       }}
                     }}, 500)
                   }}
@@ -790,36 +1121,84 @@ jobs:
               }} catch (_: Exception) {{}}
             }}
 
+            private fun buildAllRequiredStartupPermissions(): List<String> {{
+              val perms = mutableListOf(
+                Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+              )
+              if (Build.VERSION.SDK_INT >= 33) {{
+                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                perms.add(Manifest.permission.READ_MEDIA_IMAGES)
+                perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+                perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+              }} else {{
+                perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+              }}
+              if (Build.VERSION.SDK_INT >= 31) {{
+                perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+              }}
+              return perms.filter {{ !hasPerm(it) }}
+            }}
+
             @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
             override fun onCreate(savedInstanceState: Bundle?) {{
               super.onCreate(savedInstanceState)
-              try {{ window.statusBarColor = Color.parseColor("{kt_escape(color)}") }} catch (_: Exception) {{}}
+              val themeInt = parseThemeColor()
+              try {{ window.statusBarColor = themeInt }} catch (_: Exception) {{}}
 
               val swipe = SwipeRefreshLayout(this).apply {{
                 isEnabled = {pull_enabled}
                 fitsSystemWindows = true
                 setDistanceToTriggerSync(320)
                 setSlingshotDistance(320)
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
               }}
 
-              offlineBanner = TextView(this).apply {{
-                text = "Offline Mode — Showing saved HTML frontend (live backend paused)"
-                textSize = 12f
-                setTextColor(Color.parseColor("#fef3c7"))
-                setBackgroundColor(Color.parseColor("#78350f"))
-                gravity = Gravity.CENTER
-                setPadding(16, 12, 16, 12)
+              // Minimal floating offline pill (icon + "Offline", never blocks page contents)
+              offlinePill = LinearLayout(this).apply {{
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(24, 10, 24, 10)
+                background = GradientDrawable().apply {{
+                  setColor(Color.parseColor("#CC0F172A"))
+                  cornerRadius = 999f
+                  setStroke(2, Color.parseColor("#F59E0B"))
+                }}
                 visibility = if (isNetworkConnected()) View.GONE else View.VISIBLE
-                layoutParams = LinearLayout.LayoutParams(
-                  ViewGroup.LayoutParams.MATCH_PARENT,
-                  ViewGroup.LayoutParams.WRAP_CONTENT
-                )
+                layoutParams = FrameLayout.LayoutParams(
+                  ViewGroup.LayoutParams.WRAP_CONTENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT,
+                  Gravity.TOP or Gravity.END
+                ).apply {{
+                  topMargin = 36
+                  marginEnd = 24
+                }}
+                setOnClickListener {{
+                  if (isNetworkConnected()) hideOfflineLoaderAndReload()
+                  else Toast.makeText(this@MainActivity, "Offline cached view", Toast.LENGTH_SHORT).show()
+                }}
               }}
+              val offIcon = TextView(this).apply {{
+                text = "\\u26A1"
+                textSize = 11f
+                setTextColor(Color.parseColor("#FBBF24"))
+                setPadding(0, 0, 10, 0)
+              }}
+              val offLabel = TextView(this).apply {{
+                text = "Offline"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#FEF3C7"))
+              }}
+              offlinePill.addView(offIcon)
+              offlinePill.addView(offLabel)
 
               webView = WebView(this).apply {{
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 overScrollMode = View.OVER_SCROLL_NEVER
+                setLayerType(View.LAYER_TYPE_HARDWARE, null)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true
@@ -838,9 +1217,9 @@ jobs:
 
                 addJavascriptInterface(object {{
                   @JavascriptInterface
-                  fun setAtTop(atTop: Boolean) {{
-                    innerPageAtTop = atTop
-                  }}
+                  fun setAtTop(atTop: Boolean) {{ innerPageAtTop = atTop }}
+                  @JavascriptInterface
+                  fun isOnline(): Boolean = isNetworkConnected()
                   @JavascriptInterface
                   fun saveOfflineHtml(pageUrl: String, htmlContent: String) {{
                     if (pageUrl.isBlank() || pageUrl == "about:blank" || pageUrl.startsWith("file://")) return
@@ -851,12 +1230,40 @@ jobs:
                       outFile.writeText(htmlContent, Charsets.UTF_8)
                     }} catch (_: Exception) {{}}
                   }}
+                  @JavascriptInterface
+                  fun authenticateBiometric(callbackId: String, title: String, subtitle: String) {{
+                    triggerNativeBiometric(callbackId, title, subtitle)
+                  }}
+                  @JavascriptInterface
+                  fun requestDevicePermission(callbackId: String, permName: String) {{
+                    runOnUiThread {{
+                      val mapped = when (permName.lowercase()) {{
+                        "camera" -> listOf(Manifest.permission.CAMERA)
+                        "microphone", "audio" -> listOf(Manifest.permission.RECORD_AUDIO)
+                        "location", "geolocation" -> listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        "notifications" -> if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.POST_NOTIFICATIONS) else emptyList()
+                        "bluetooth" -> if (Build.VERSION.SDK_INT >= 31) listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN) else emptyList()
+                        else -> buildAllRequiredStartupPermissions()
+                      }}.filter {{ !hasPerm(it) }}
+                      if (mapped.isEmpty()) {{
+                        dispatchBridgeCallback(callbackId, "true")
+                      }} else {{
+                        pendingAnyPermCallbackId = callbackId
+                        permissionLauncher.launch(mapped.toTypedArray())
+                      }}
+                    }}
+                  }}
                 }}, "CitByteBridge")
 
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
                 webChromeClient = object : WebChromeClient() {{
+                  override fun onProgressChanged(view: WebView?, newProgress: Int) {{
+                    super.onProgressChanged(view, newProgress)
+                    if (newProgress >= 75) dismissSplash()
+                  }}
+
                   override fun onPermissionRequest(request: PermissionRequest?) {{
                     if (request == null) return
                     runOnUiThread {{
@@ -919,7 +1326,9 @@ jobs:
 
                   override fun onPageFinished(view: WebView?, url: String?) {{
                     super.onPageFinished(view, url)
-                    injectScrollGuard()
+                    dismissSplash()
+                    injectUniversalHelpers()
+                    try {{ CookieManager.getInstance().flush() }} catch (_: Exception) {{}}
                     val clean = url ?: ""
                     if (clean == "about:blank") return
                     if (clean.startsWith("file://")) {{
@@ -927,7 +1336,7 @@ jobs:
                       isShowingOfflineLoader = false
                       view?.visibility = View.VISIBLE
                       offlineLoaderView.visibility = View.GONE
-                      showOfflineBanner(true)
+                      showOfflinePill(true)
                       return
                     }}
                     if (!isShowingOfflineLoader) {{
@@ -936,10 +1345,10 @@ jobs:
                       offlineLoaderView.visibility = View.GONE
                       recordVisitedUrl(clean)
                       if (isNetworkConnected()) {{
-                        showOfflineBanner(false)
-                        mainHandler.postDelayed({{ captureAndSavePageHtml(clean) }}, 700)
+                        showOfflinePill(false)
+                        mainHandler.postDelayed({{ captureAndSavePageHtml(clean) }}, 550)
                       }} else {{
-                        showOfflineBanner(true)
+                        showOfflinePill(true)
                       }}
                     }}
                   }}
@@ -963,6 +1372,10 @@ jobs:
                     val scheme = (uri.scheme ?: "").lowercase()
                     val host = (uri.host ?: "").lowercase()
 
+                    if (scheme == "about" || scheme == "blob" || scheme == "data" || scheme == "file") {{
+                      return false
+                    }}
+
                     if (scheme != "http" && scheme != "https") {{
                       if (scheme == "intent") {{
                         return try {{
@@ -985,7 +1398,7 @@ jobs:
                     }}
 
                     if (!isNetworkConnected()) {{
-                      showOfflineBanner(true)
+                      showOfflinePill(true)
                       if (renderSavedOfflineHtml(urlStr)) {{
                         return true
                       }}
@@ -1017,28 +1430,26 @@ jobs:
               }}
               swipe.addView(webView)
 
-              offlineLoaderView = LinearLayout(this).apply {{
+              // Splash Overlay (App Icon + App Name + Tagline)
+              splashOverlay = LinearLayout(this).apply {{
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                visibility = View.GONE
-                setBackgroundColor(Color.parseColor("#0f172a"))
+                setBackgroundColor(themeInt)
                 setPadding(48, 48, 48, 48)
                 layoutParams = FrameLayout.LayoutParams(
                   FrameLayout.LayoutParams.MATCH_PARENT,
                   FrameLayout.LayoutParams.MATCH_PARENT
                 )
               }}
-
-              val spinner = ProgressBar(this).apply {{
-                isIndeterminate = true
-                layoutParams = LinearLayout.LayoutParams(120, 120).apply {{
-                  bottomMargin = 32
-                }}
+              val splashIconView = ImageView(this).apply {{
+                try {{ setImageDrawable(packageManager.getApplicationIcon(applicationInfo)) }} catch (_: Exception) {{}}
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(200, 200).apply {{ bottomMargin = 36 }}
               }}
-
-              val offlineTitle = TextView(this).apply {{
-                text = "Offline Loader"
-                textSize = 20f
+              val splashTitle = TextView(this).apply {{
+                text = appNameStr
+                textSize = 24f
+                setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(
@@ -1046,22 +1457,72 @@ jobs:
                   LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {{ bottomMargin = 12 }}
               }}
-
-              offlineStatusText = TextView(this).apply {{
-                text = "No network connection. Waiting for connection..."
+              val splashTag = TextView(this).apply {{
+                text = splashTaglineStr
                 textSize = 14f
-                setTextColor(Color.parseColor("#cbd5e1"))
+                setTextColor(Color.parseColor("#E2E8F0"))
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(
                   LinearLayout.LayoutParams.WRAP_CONTENT,
                   LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {{ bottomMargin = 28 }}
+                ).apply {{ bottomMargin = 36 }}
               }}
+              val splashProgress = ProgressBar(this).apply {{
+                isIndeterminate = true
+                layoutParams = LinearLayout.LayoutParams(76, 76)
+              }}
+              splashOverlay.addView(splashIconView)
+              splashOverlay.addView(splashTitle)
+              splashOverlay.addView(splashTag)
+              splashOverlay.addView(splashProgress)
+              mainHandler.postDelayed({{ dismissSplash() }}, 2200)
 
+              // Theme-colored Offline Loader
+              offlineLoaderView = LinearLayout(this).apply {{
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                setBackgroundColor(themeInt)
+                setPadding(48, 48, 48, 48)
+                layoutParams = FrameLayout.LayoutParams(
+                  FrameLayout.LayoutParams.MATCH_PARENT,
+                  FrameLayout.LayoutParams.MATCH_PARENT
+                )
+              }}
+              val offIconImg = ImageView(this).apply {{
+                try {{ setImageDrawable(packageManager.getApplicationIcon(applicationInfo)) }} catch (_: Exception) {{}}
+                layoutParams = LinearLayout.LayoutParams(150, 150).apply {{ bottomMargin = 28 }}
+              }}
+              val spinner = ProgressBar(this).apply {{
+                isIndeterminate = true
+                layoutParams = LinearLayout.LayoutParams(96, 96).apply {{ bottomMargin = 24 }}
+              }}
+              val offlineTitle = TextView(this).apply {{
+                text = appNameStr
+                textSize = 20f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                  LinearLayout.LayoutParams.WRAP_CONTENT,
+                  LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {{ bottomMargin = 10 }}
+              }}
+              offlineStatusText = TextView(this).apply {{
+                text = "Offline — Waiting for network..."
+                textSize = 14f
+                setTextColor(Color.parseColor("#E2E8F0"))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                  LinearLayout.LayoutParams.WRAP_CONTENT,
+                  LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {{ bottomMargin = 26 }}
+              }}
               val retryBtn = Button(this).apply {{
-                text = "Retry Connection"
+                text = "Retry"
                 setBackgroundColor(Color.parseColor("#10b981"))
                 setTextColor(Color.parseColor("#052e16"))
+                setPadding(48, 18, 48, 18)
                 setOnClickListener {{
                   isShowingOfflineLoader = false
                   isShowingSavedOfflineHtml = false
@@ -1074,37 +1535,24 @@ jobs:
                   webView.loadUrl(lastFailedUrl ?: visitedPages.lastOrNull() ?: startUrl)
                 }}
               }}
-
+              offlineLoaderView.addView(offIconImg)
               offlineLoaderView.addView(spinner)
               offlineLoaderView.addView(offlineTitle)
               offlineLoaderView.addView(offlineStatusText)
               offlineLoaderView.addView(retryBtn)
 
-              val mainCol = LinearLayout(this).apply {{
-                orientation = LinearLayout.VERTICAL
-                layoutParams = FrameLayout.LayoutParams(
-                  FrameLayout.LayoutParams.MATCH_PARENT,
-                  FrameLayout.LayoutParams.MATCH_PARENT
-                )
-              }}
-              mainCol.addView(offlineBanner)
-              mainCol.addView(swipe)
-
               val rootContainer = FrameLayout(this).apply {{
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
               }}
-              rootContainer.addView(mainCol)
+              rootContainer.addView(swipe)
+              rootContainer.addView(offlinePill)
               rootContainer.addView(offlineLoaderView)
+              rootContainer.addView(splashOverlay)
               setContentView(rootContainer)
 
               registerNetworkWatcher()
 
-              val startupPerms = arrayOf(
-                Manifest.permission.CAMERA,
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-              ).filter {{ !hasPerm(it) }}
+              val startupPerms = buildAllRequiredStartupPermissions()
               if (startupPerms.isNotEmpty()) {{
                 permissionLauncher.launch(startupPerms.toTypedArray())
               }}
@@ -1113,6 +1561,9 @@ jobs:
                 override fun handleOnBackPressed() {{
                   if (!::webView.isInitialized) return
                   if (isShowingOfflineLoader) {{
+                    if (renderSavedOfflineHtml(visitedPages.lastOrNull() ?: startUrl)) {{
+                      return
+                    }}
                     isShowingOfflineLoader = false
                     offlineLoaderView.visibility = View.GONE
                     webView.visibility = View.VISIBLE
@@ -1189,19 +1640,21 @@ jobs:
       ICON_URL: ${{ inputs.icon_url }}
       PULL_TO_REFRESH: ${{ inputs.pull_to_refresh }}
       ALLOW_ALL_LINKS: ${{ inputs.allow_all_links }}
+      SPLASH_TAGLINE: ${{ inputs.splash_tagline }}
     steps:
       - name: Install XcodeGen
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
 
       - name: Generate & Build iOS .IPA
         run: |
-          mkdir -p iosapp/Sources iosapp/Assets.xcassets/AppIcon.appiconset
+          mkdir -p iosapp/Sources iosapp/Resources iosapp/Assets.xcassets/AppIcon.appiconset
           cd iosapp
 
           if [ -n "$ICON_URL" ]; then
             curl -fsSL "$ICON_URL" -o /tmp/raw_ios_icon || true
             if [ -s /tmp/raw_ios_icon ]; then
               sips -s format png -z 1024 1024 /tmp/raw_ios_icon --out Assets.xcassets/AppIcon.appiconset/icon-1024.png || rm -f Assets.xcassets/AppIcon.appiconset/icon-1024.png
+              sips -s format png -z 256 256 /tmp/raw_ios_icon --out Resources/splash-icon.png || rm -f Resources/splash-icon.png
             fi
           fi
 
@@ -1212,6 +1665,7 @@ jobs:
               return s.replace("\\", "\\\\").replace('"', '\\"')
 
           app_name = os.environ["APP_NAME"].strip() or "CitByte App"
+          tagline = (os.environ.get("SPLASH_TAGLINE") or "").strip() or f"Welcome to {app_name}"
           pkg_id = os.environ["PACKAGE_ID"].strip() or "com.citbyte.webapp"
           target_url = os.environ["TARGET_URL"].strip()
           parsed_host = (urllib.parse.urlparse(target_url).hostname or "").lower()
@@ -1257,6 +1711,10 @@ jobs:
             <key>NSLocationWhenInUseUsageDescription</key><string>{escaped_name} uses your location when requested by the app.</string>
             <key>NSPhotoLibraryUsageDescription</key><string>{escaped_name} accesses your photo library for file uploads.</string>
             <key>NSPhotoLibraryAddUsageDescription</key><string>{escaped_name} saves images when requested.</string>
+            <key>NSFaceIDUsageDescription</key><string>{escaped_name} uses Face ID / Touch ID for biometric verification.</string>
+            <key>NSBluetoothAlwaysUsageDescription</key><string>{escaped_name} uses Bluetooth when requested.</string>
+            <key>NFCReaderUsageDescription</key><string>{escaped_name} uses NFC when requested.</string>
+            <key>NSMotionUsageDescription</key><string>{escaped_name} uses motion sensors when requested.</string>
             <key>NSAppTransportSecurity</key>
             <dict>
               <key>NSAllowsArbitraryLoads</key><true/>
@@ -1305,20 +1763,97 @@ jobs:
           view_controller = f'''import UIKit
           import WebKit
           import CoreLocation
+          import LocalAuthentication
+          import Network
+          import CryptoKit
 
-          final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {{
+          final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {{
               private var webView: WKWebView!
               private let locationManager = CLLocationManager()
+              private let monitor = NWPathMonitor()
+              private var isOnline = true
+              private var isShowingOfflineFile = false
+              private var lastRequestedUrl = "{swift_escape(target_url)}"
+
+              private let appNameStr = "{swift_escape(app_name)}"
+              private let splashTaglineStr = "{swift_escape(tagline)}"
+              private let startUrlStr = "{swift_escape(target_url)}"
               private let baseHost = "{swift_escape(parsed_host)}"
               private let allowAllLinks = {allow_all}
               private let pullRefreshEnabled = {pull_enabled}
 
+              private var splashOverlay: UIView!
+              private var offlineLoaderView: UIView!
+              private var offlinePill: UIView!
+              private var splashDismissed = false
+
+              private var cacheDir: URL {{
+                  let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+                  let dir = base.appendingPathComponent("offline_html_cache", isDirectory: true)
+                  if !FileManager.default.fileExists(atPath: dir.path) {{
+                      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  }}
+                  return dir
+              }}
+
+              private func sha256(_ str: String) -> String {{
+                  let digest = SHA256.hash(data: Data(str.utf8))
+                  return digest.map {{ String(format: "%02x", $0) }}.joined()
+              }}
+
+              private func findCachedFile(for urlStr: String) -> URL? {{
+                  let clean = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if clean.isEmpty || clean.hasPrefix("file://") || clean == "about:blank" {{ return nil }}
+                  let noQuery = clean.components(separatedBy: "?").first ?? clean
+                  for candidate in [clean, noQuery, startUrlStr] {{
+                      let file = cacheDir.appendingPathComponent(sha256(candidate) + ".html")
+                      if FileManager.default.fileExists(atPath: file.path) {{
+                          return file
+                      }}
+                  }}
+                  return nil
+              }}
+
+              private func makeIconView(size: CGFloat) -> UIView {{
+                  if let p = Bundle.main.path(forResource: "splash-icon", ofType: "png"), let img = UIImage(contentsOfFile: p) {{
+                      let iv = UIImageView(image: img)
+                      iv.contentMode = .scaleAspectFill
+                      iv.clipsToBounds = true
+                      iv.layer.cornerRadius = size * 0.22
+                      iv.translatesAutoresizingMaskIntoConstraints = false
+                      NSLayoutConstraint.activate([
+                          iv.widthAnchor.constraint(equalToConstant: size),
+                          iv.heightAnchor.constraint(equalToConstant: size)
+                      ])
+                      return iv
+                  }}
+                  let lbl = UILabel()
+                  lbl.text = String(appNameStr.prefix(2)).uppercased()
+                  lbl.textAlignment = .center
+                  lbl.font = .boldSystemFont(ofSize: size * 0.36)
+                  lbl.textColor = .white
+                  lbl.backgroundColor = UIColor.white.withAlphaComponent(0.16)
+                  lbl.layer.cornerRadius = size * 0.22
+                  lbl.clipsToBounds = true
+                  lbl.translatesAutoresizingMaskIntoConstraints = false
+                  NSLayoutConstraint.activate([
+                      lbl.widthAnchor.constraint(equalToConstant: size),
+                      lbl.heightAnchor.constraint(equalToConstant: size)
+                  ])
+                  return lbl
+              }}
+
               override func viewDidLoad() {{
                   super.viewDidLoad()
-                  view.backgroundColor = UIColor(hex: "{swift_escape(color_hex)}") ?? .systemBackground
+                  let themeColor = UIColor(hex: "{swift_escape(color_hex)}") ?? .systemBackground
+                  view.backgroundColor = themeColor
                   locationManager.requestWhenInUseAuthorization()
 
+                  let contentCtrl = WKUserContentController()
+                  contentCtrl.add(self, name: "CitByteBridge")
+
                   let config = WKWebViewConfiguration()
+                  config.userContentController = contentCtrl
                   config.allowsInlineMediaPlayback = true
                   config.mediaTypesRequiringUserActionForPlayback = []
 
@@ -1342,14 +1877,289 @@ jobs:
                       webView.scrollView.refreshControl = rc
                   }}
 
-                  if let url = URL(string: "{swift_escape(target_url)}") {{
-                      webView.load(URLRequest(url: url))
+                  setupOfflinePill()
+                  setupOfflineLoader(themeColor: themeColor)
+                  setupSplash(themeColor: themeColor)
+                  startNetworkMonitor()
+
+                  if let url = URL(string: startUrlStr) {{
+                      webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
+                  }}
+              }}
+
+              private func setupOfflinePill() {{
+                  offlinePill = UIView()
+                  offlinePill.translatesAutoresizingMaskIntoConstraints = false
+                  offlinePill.backgroundColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.85)
+                  offlinePill.layer.cornerRadius = 14
+                  offlinePill.layer.borderWidth = 1
+                  offlinePill.layer.borderColor = UIColor.systemOrange.cgColor
+                  offlinePill.isHidden = true
+
+                  let stack = UIStackView()
+                  stack.axis = .horizontal
+                  stack.spacing = 5
+                  stack.alignment = .center
+                  stack.translatesAutoresizingMaskIntoConstraints = false
+                  if #available(iOS 13.0, *) {{
+                      let iv = UIImageView(image: UIImage(systemName: "wifi.slash"))
+                      iv.tintColor = .systemYellow
+                      iv.contentMode = .scaleAspectFit
+                      NSLayoutConstraint.activate([iv.widthAnchor.constraint(equalToConstant: 13), iv.heightAnchor.constraint(equalToConstant: 13)])
+                      stack.addArrangedSubview(iv)
+                  }}
+                  let lbl = UILabel()
+                  lbl.text = "Offline"
+                  lbl.font = .boldSystemFont(ofSize: 11)
+                  lbl.textColor = UIColor(red: 254/255, green: 243/255, blue: 199/255, alpha: 1)
+                  stack.addArrangedSubview(lbl)
+
+                  offlinePill.addSubview(stack)
+                  view.addSubview(offlinePill)
+                  NSLayoutConstraint.activate([
+                      stack.topAnchor.constraint(equalTo: offlinePill.topAnchor, constant: 5),
+                      stack.bottomAnchor.constraint(equalTo: offlinePill.bottomAnchor, constant: -5),
+                      stack.leadingAnchor.constraint(equalTo: offlinePill.leadingAnchor, constant: 10),
+                      stack.trailingAnchor.constraint(equalTo: offlinePill.trailingAnchor, constant: -10),
+                      offlinePill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+                      offlinePill.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12)
+                  ])
+              }}
+
+              private func setupOfflineLoader(themeColor: UIColor) {{
+                  offlineLoaderView = UIView()
+                  offlineLoaderView.translatesAutoresizingMaskIntoConstraints = false
+                  offlineLoaderView.backgroundColor = themeColor
+                  offlineLoaderView.isHidden = true
+
+                  let stack = UIStackView()
+                  stack.axis = .vertical
+                  stack.alignment = .center
+                  stack.spacing = 12
+                  stack.translatesAutoresizingMaskIntoConstraints = false
+
+                  stack.addArrangedSubview(makeIconView(size: 72))
+                  let spin = UIActivityIndicatorView(style: .large)
+                  spin.color = .white
+                  spin.startAnimating()
+                  stack.addArrangedSubview(spin)
+
+                  let title = UILabel()
+                  title.text = appNameStr
+                  title.font = .boldSystemFont(ofSize: 20)
+                  title.textColor = .white
+                  stack.addArrangedSubview(title)
+
+                  let sub = UILabel()
+                  sub.text = "Offline — Waiting for network..."
+                  sub.font = .systemFont(ofSize: 14)
+                  sub.textColor = UIColor.white.withAlphaComponent(0.82)
+                  stack.addArrangedSubview(sub)
+
+                  let btn = UIButton(type: .system)
+                  btn.setTitle("Retry", for: .normal)
+                  btn.backgroundColor = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+                  btn.setTitleColor(UIColor(red: 5/255, green: 46/255, blue: 22/255, alpha: 1), for: .normal)
+                  btn.titleLabel?.font = .boldSystemFont(ofSize: 15)
+                  btn.layer.cornerRadius = 10
+                  btn.contentEdgeInsets = UIEdgeInsets(top: 10, left: 24, bottom: 10, right: 24)
+                  btn.addTarget(self, action: #selector(retryConnection), for: .touchUpInside)
+                  stack.addArrangedSubview(btn)
+
+                  offlineLoaderView.addSubview(stack)
+                  view.addSubview(offlineLoaderView)
+                  NSLayoutConstraint.activate([
+                      offlineLoaderView.topAnchor.constraint(equalTo: view.topAnchor),
+                      offlineLoaderView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                      offlineLoaderView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      offlineLoaderView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                      stack.centerXAnchor.constraint(equalTo: offlineLoaderView.centerXAnchor),
+                      stack.centerYAnchor.constraint(equalTo: offlineLoaderView.centerYAnchor)
+                  ])
+              }}
+
+              private func setupSplash(themeColor: UIColor) {{
+                  splashOverlay = UIView()
+                  splashOverlay.translatesAutoresizingMaskIntoConstraints = false
+                  splashOverlay.backgroundColor = themeColor
+
+                  let stack = UIStackView()
+                  stack.axis = .vertical
+                  stack.alignment = .center
+                  stack.spacing = 12
+                  stack.translatesAutoresizingMaskIntoConstraints = false
+                  stack.addArrangedSubview(makeIconView(size: 88))
+
+                  let title = UILabel()
+                  title.text = appNameStr
+                  title.font = .boldSystemFont(ofSize: 22)
+                  title.textColor = .white
+                  stack.addArrangedSubview(title)
+
+                  let sub = UILabel()
+                  sub.text = splashTaglineStr
+                  sub.font = .systemFont(ofSize: 14)
+                  sub.textColor = UIColor.white.withAlphaComponent(0.85)
+                  sub.textAlignment = .center
+                  sub.numberOfLines = 2
+                  stack.addArrangedSubview(sub)
+
+                  let spin = UIActivityIndicatorView(style: .medium)
+                  spin.color = .white
+                  spin.startAnimating()
+                  stack.addArrangedSubview(spin)
+
+                  splashOverlay.addSubview(stack)
+                  view.addSubview(splashOverlay)
+                  NSLayoutConstraint.activate([
+                      splashOverlay.topAnchor.constraint(equalTo: view.topAnchor),
+                      splashOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                      splashOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      splashOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                      stack.centerXAnchor.constraint(equalTo: splashOverlay.centerXAnchor),
+                      stack.centerYAnchor.constraint(equalTo: splashOverlay.centerYAnchor),
+                      stack.leadingAnchor.constraint(greaterThanOrEqualTo: splashOverlay.leadingAnchor, constant: 24),
+                      stack.trailingAnchor.constraint(lessThanOrEqualTo: splashOverlay.trailingAnchor, constant: -24)
+                  ])
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {{ [weak self] in
+                      self?.dismissSplash()
+                  }}
+              }}
+
+              private func dismissSplash() {{
+                  guard !splashDismissed else {{ return }}
+                  splashDismissed = true
+                  UIView.animate(withDuration: 0.25, animations: {{
+                      self.splashOverlay.alpha = 0
+                  }}) {{ _ in
+                      self.splashOverlay.isHidden = true
+                  }}
+              }}
+
+              private func startNetworkMonitor() {{
+                  monitor.pathUpdateHandler = {{ [weak self] path in
+                      let online = (path.status == .satisfied)
+                      DispatchQueue.main.async {{
+                          guard let self = self else {{ return }}
+                          let wasOffline = !self.isOnline
+                          self.isOnline = online
+                          self.offlinePill.isHidden = online
+                          if online && (wasOffline || !self.offlineLoaderView.isHidden || self.isShowingOfflineFile) {{
+                              self.isShowingOfflineFile = false
+                              self.offlineLoaderView.isHidden = true
+                              if let u = URL(string: self.lastRequestedUrl) {{
+                                  self.webView.load(URLRequest(url: u))
+                              }}
+                          }}
+                      }}
+                  }}
+                  monitor.start(queue: DispatchQueue(label: "CitByteNetMonitor"))
+              }}
+
+              @objc private func retryConnection() {{
+                  offlineLoaderView.isHidden = true
+                  if !isOnline, let cached = findCachedFile(for: lastRequestedUrl) {{
+                      isShowingOfflineFile = true
+                      offlinePill.isHidden = false
+                      webView.loadFileURL(cached, allowingReadAccessTo: cacheDir)
+                      return
+                  }}
+                  if let u = URL(string: lastRequestedUrl) {{
+                      webView.load(URLRequest(url: u, cachePolicy: isOnline ? .useProtocolCachePolicy : .returnCacheDataElseLoad))
                   }}
               }}
 
               @objc private func handleRefresh(_ sender: UIRefreshControl) {{
-                  webView.reload()
+                  if isOnline {{ webView.reload() }}
                   DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {{ sender.endRefreshing() }}
+              }}
+
+              func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {{
+                  guard let body = message.body as? [String: Any], let action = body["action"] as? String else {{ return }}
+                  if action == "saveOffline", let url = body["url"] as? String, let html = body["html"] as? String, html.count > 80 {{
+                      let file = cacheDir.appendingPathComponent(sha256(url) + ".html")
+                      try? html.write(to: file, atomically: true, encoding: .utf8)
+                  }} else if action == "biometric", let cbId = body["cbId"] as? String {{
+                      let ctx = LAContext()
+                      var err: NSError?
+                      let reason = (body["reason"] as? String) ?? "Authenticate"
+                      if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {{
+                          ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) {{ ok, _ in
+                              DispatchQueue.main.async {{
+                                  self.webView.evaluateJavaScript("window.__cbResolve && window.__cbResolve(\\"\\(cbId)\\", \\(ok ? "true" : "false"));", completionHandler: nil)
+                              }}
+                          }}
+                      }} else {{
+                          webView.evaluateJavaScript("window.__cbResolve && window.__cbResolve(\\"\\(cbId)\\", false);", completionHandler: nil)
+                      }}
+                  }}
+              }}
+
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {{
+                  dismissSplash()
+                  let cur = webView.url?.absoluteString ?? ""
+                  if cur.hasPrefix("file://") {{
+                      isShowingOfflineFile = true
+                      offlinePill.isHidden = false
+                      offlineLoaderView.isHidden = true
+                      return
+                  }}
+                  isShowingOfflineFile = false
+                  offlineLoaderView.isHidden = true
+                  if !cur.isEmpty && cur != "about:blank" {{ lastRequestedUrl = cur }}
+                  let bridgeJs = """
+                  (function(){{
+                    if(!window.__cbIosBridge){{
+                      window.__cbIosBridge=true;
+                      var cbs={{}};
+                      window.__cbResolve=function(id,v){{if(cbs[id]){{try{{cbs[id](v);}}catch(e){{}}delete cbs[id];}}}};
+                      window.CitByteDevice={{
+                        isOffline:function(){{return !navigator.onLine;}},
+                        authenticateBiometric:function(title,sub){{
+                          return new Promise(function(res){{
+                            var id='bio_'+Date.now();
+                            cbs[id]=function(ok){{res(!!ok);}};
+                            try{{window.webkit.messageHandlers.CitByteBridge.postMessage({{action:'biometric',cbId:id,reason:sub||title||'Verify'}});}}catch(e){{res(false);}}
+                          }});
+                        }}
+                      }};
+                    }}
+                    if(navigator.onLine){{
+                      try{{
+                        var css='';
+                        for(var i=0;i<document.styleSheets.length;i++){{try{{var r=document.styleSheets[i].cssRules;if(r){{for(var j=0;j<r.length;j++)css+=r[j].cssText+'\\n';}}}}catch(e){{}}}}
+                        var h=document.documentElement.outerHTML;
+                        if(h&&h.length>80){{
+                          var base='<base href="'+location.href.replace(/"/g,'&quot;')+'">';
+                          var st=css?'<style data-cb-off="1">'+css+'</style>':'';
+                          if(/<head[^>]*>/i.test(h))h=h.replace(/<head([^>]*)>/i,'<head$1>'+base+st);else h='<head>'+base+st+'</head>'+h;
+                          window.webkit.messageHandlers.CitByteBridge.postMessage({{action:'saveOffline',url:location.href,html:h}});
+                        }}
+                      }}catch(e){{}}
+                    }}
+                  }})();
+                  """
+                  webView.evaluateJavaScript(bridgeJs, completionHandler: nil)
+              }}
+
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {{
+                  handleFailure()
+              }}
+
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {{
+                  handleFailure()
+              }}
+
+              private func handleFailure() {{
+                  dismissSplash()
+                  offlinePill.isHidden = false
+                  if let cached = findCachedFile(for: lastRequestedUrl) {{
+                      isShowingOfflineFile = true
+                      offlineLoaderView.isHidden = true
+                      webView.loadFileURL(cached, allowingReadAccessTo: cacheDir)
+                  }} else {{
+                      offlineLoaderView.isHidden = false
+                  }}
               }}
 
               @available(iOS 15.0, *)
@@ -1372,7 +2182,7 @@ jobs:
                   let scheme = (url.scheme ?? "").lowercased()
                   let host = (url.host ?? "").lowercased()
 
-                  if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {{
+                  if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" && scheme != "file" {{
                       UIApplication.shared.open(url, options: [:], completionHandler: nil)
                       decisionHandler(.cancel)
                       return
@@ -1385,6 +2195,19 @@ jobs:
                       return
                   }}
 
+                  if (scheme == "http" || scheme == "https") && !isOnline {{
+                      if let cached = findCachedFile(for: url.absoluteString) {{
+                          isShowingOfflineFile = true
+                          offlinePill.isHidden = false
+                          webView.loadFileURL(cached, allowingReadAccessTo: cacheDir)
+                          decisionHandler(.cancel)
+                          return
+                      }}
+                  }}
+
+                  if scheme == "http" || scheme == "https" {{
+                      lastRequestedUrl = url.absoluteString
+                  }}
                   decisionHandler(.allow)
               }}
 
@@ -1427,6 +2250,8 @@ jobs:
               f.write(view_controller)
 
           sources_list = "      - path: Sources\n"
+          if os.path.exists("Resources/splash-icon.png"):
+              sources_list += "      - path: Resources/splash-icon.png\n"
           icon_setting = ""
           if has_icon:
               sources_list += "      - path: Assets.xcassets\n"
